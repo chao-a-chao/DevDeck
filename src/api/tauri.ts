@@ -231,6 +231,14 @@ export interface GitSummary {
   repoState: "merging" | "rebasing" | "cherry_picking" | "reverting" | "bisecting" | null;
   changedCount: number;
   repoChangedCount: number;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  conflictedCount: number;
+  repoStagedCount: number;
+  repoUnstagedCount: number;
+  repoUntrackedCount: number;
+  repoConflictedCount: number;
   error: string | null;
 }
 
@@ -266,6 +274,7 @@ export interface GitSnapshot {
   files: GitChangedFile[];
   filesTruncated: boolean;
   commits: GitCommitNode[];
+  unpushedHashes: string[];
 }
 
 export interface GitCommitFile {

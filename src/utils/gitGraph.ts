@@ -185,6 +185,9 @@ export const GIT_LANE_PALETTE = [
 ] as const;
 
 export const GIT_WORKTREE_COLOR = "var(--signal-warn)";
+export const GIT_STAGED_COLOR = "var(--signal-running)";
+
+export type GitVirtualNodeKind = "unstaged" | "staged";
 
 export interface GitGraphEdge {
   d: string;
@@ -195,8 +198,10 @@ export interface GitGraphEdge {
 export interface GitGraphRow {
   rowIndex: number;
   isWorktree: boolean;
+  virtualKind: GitVirtualNodeKind | null;
   isHead: boolean;
   isMerge: boolean;
+  isUnpushed: boolean;
   col: number;
   cx: number;
   cy: number;
@@ -242,16 +247,24 @@ function allocFreeSlot(lanes: Array<ActiveLane | null>, avoidCol = -1): number {
   return lanes.length;
 }
 
+export interface CommitGraphWorktreeOptions {
+  stagedCount: number;
+  unstagedCount: number;
+  headOid: string | null;
+  unpushedHashes?: readonly string[];
+}
+
 /**
  * Compute deterministic swimlane coordinates and continuous cubic Bezier SVG paths
- * from topologically sorted Git commits (plus an optional uncommitted working-tree node).
+ * from topologically sorted Git commits (plus optional unstaged & staged virtual nodes).
  */
 export function computeCommitGraphLayout(
   commits: GitCommitNode[],
-  worktree?: { changedCount: number; headOid: string | null } | null
+  worktree?: CommitGraphWorktreeOptions | null
 ): GitGraphLayout {
   interface InputItem {
     isWorktree: boolean;
+    virtualKind: GitVirtualNodeKind | null;
     hash: string;
     parents: string[];
     commit: GitCommitNode | null;
@@ -259,19 +272,38 @@ export function computeCommitGraphLayout(
   }
 
   const items: InputItem[] = [];
-  if (worktree && worktree.changedCount > 0) {
+  const headOid = worktree?.headOid ?? null;
+  const stagedCount = worktree?.stagedCount ?? 0;
+  const unstagedCount = worktree?.unstagedCount ?? 0;
+  const unpushedSet = new Set<string>(worktree?.unpushedHashes ?? []);
+
+  if (unstagedCount > 0) {
+    const parentTarget = stagedCount > 0 ? "__STAGED__" : headOid;
     items.push({
       isWorktree: true,
-      hash: "__WORKTREE__",
-      parents: worktree.headOid ? [worktree.headOid] : [],
+      virtualKind: "unstaged",
+      hash: "__UNSTAGED__",
+      parents: parentTarget ? [parentTarget] : [],
       commit: null,
-      worktreeCount: worktree.changedCount,
+      worktreeCount: unstagedCount,
+    });
+  }
+
+  if (stagedCount > 0) {
+    items.push({
+      isWorktree: true,
+      virtualKind: "staged",
+      hash: "__STAGED__",
+      parents: headOid ? [headOid] : [],
+      commit: null,
+      worktreeCount: stagedCount,
     });
   }
 
   for (const commit of commits) {
     items.push({
       isWorktree: false,
+      virtualKind: null,
       hash: commit.hash,
       parents: commit.parents,
       commit,
@@ -279,7 +311,6 @@ export function computeCommitGraphLayout(
     });
   }
 
-  const headOid = worktree?.headOid ?? null;
   const lanes: Array<ActiveLane | null> = [];
   const edges: GitGraphEdge[] = [];
   const rows: GitGraphRow[] = [];
@@ -319,9 +350,15 @@ export function computeCommitGraphLayout(
         dashed: primaryLane.dashed,
       });
 
-      // If the incoming edge came from the virtual dashed worktree node, allocate a real solid
-      // branch color for HEAD and its history instead of painting the whole branch amber.
-      nodeColor = primaryLane.dashed ? pickColor() : primaryLane.color;
+      // Keep distinct semantic colors for staged vs unstaged virtual nodes, and allocate a
+      // fresh real solid branch color once we enter HEAD from any dashed virtual edge.
+      if (item.virtualKind === "staged") {
+        nodeColor = GIT_STAGED_COLOR;
+      } else if (item.virtualKind === "unstaged") {
+        nodeColor = GIT_WORKTREE_COLOR;
+      } else {
+        nodeColor = primaryLane.dashed ? pickColor() : primaryLane.color;
+      }
 
       // Converge any additional lanes pointing to the same commit into nodeCol
       for (let i = 1; i < matchingCols.length; i++) {
@@ -339,7 +376,12 @@ export function computeCommitGraphLayout(
       if (nodeCol === lanes.length) {
         lanes.push(null);
       }
-      nodeColor = item.isWorktree ? GIT_WORKTREE_COLOR : pickColor();
+      nodeColor =
+        item.virtualKind === "staged"
+          ? GIT_STAGED_COLOR
+          : item.virtualKind === "unstaged"
+            ? GIT_WORKTREE_COLOR
+            : pickColor();
     }
 
     // Pass-through lanes stay straight from yTop -> yBot
@@ -427,8 +469,10 @@ export function computeCommitGraphLayout(
     rows.push({
       rowIndex: r,
       isWorktree: item.isWorktree,
+      virtualKind: item.virtualKind,
       isHead,
       isMerge: !item.isWorktree && item.parents.length > 1,
+      isUnpushed: !item.isWorktree && unpushedSet.has(item.hash),
       col: nodeCol,
       cx: laneX(nodeCol),
       cy: yMid,

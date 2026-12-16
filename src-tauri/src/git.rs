@@ -40,6 +40,16 @@ pub struct GitSummary {
     pub changed_count: usize,
     /// Total number of changed files across the entire git repository.
     pub repo_changed_count: usize,
+    /// Granular status counts inside the current project cwd scope.
+    pub staged_count: usize,
+    pub unstaged_count: usize,
+    pub untracked_count: usize,
+    pub conflicted_count: usize,
+    /// Granular status counts across the entire git repository.
+    pub repo_staged_count: usize,
+    pub repo_unstaged_count: usize,
+    pub repo_untracked_count: usize,
+    pub repo_conflicted_count: usize,
     pub error: Option<String>,
 }
 
@@ -59,6 +69,14 @@ impl GitSummary {
             repo_state: None,
             changed_count: 0,
             repo_changed_count: 0,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflicted_count: 0,
+            repo_staged_count: 0,
+            repo_unstaged_count: 0,
+            repo_untracked_count: 0,
+            repo_conflicted_count: 0,
             error,
         }
     }
@@ -107,6 +125,8 @@ pub struct GitSnapshot {
     pub files: Vec<GitChangedFile>,
     pub files_truncated: bool,
     pub commits: Vec<GitCommitNode>,
+    /// Full hashes of local commits reachable from HEAD that have not been pushed to upstream (`@{u}..HEAD`).
+    pub unpushed_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -404,6 +424,14 @@ pub(crate) struct ParsedStatus {
     pub files: Vec<GitChangedFile>,
     pub changed_count: usize,
     pub repo_changed_count: usize,
+    pub staged_count: usize,
+    pub unstaged_count: usize,
+    pub untracked_count: usize,
+    pub conflicted_count: usize,
+    pub repo_staged_count: usize,
+    pub repo_unstaged_count: usize,
+    pub repo_untracked_count: usize,
+    pub repo_conflicted_count: usize,
     pub files_truncated: bool,
 }
 
@@ -424,6 +452,14 @@ pub(crate) fn parse_porcelain_v2_z(
     let mut files: Vec<GitChangedFile> = Vec::new();
     let mut changed_count: usize = 0;
     let mut repo_changed_count: usize = 0;
+    let mut staged_count: usize = 0;
+    let mut unstaged_count: usize = 0;
+    let mut untracked_count: usize = 0;
+    let mut conflicted_count: usize = 0;
+    let mut repo_staged_count: usize = 0;
+    let mut repo_unstaged_count: usize = 0;
+    let mut repo_untracked_count: usize = 0;
+    let mut repo_conflicted_count: usize = 0;
     let mut files_truncated = false;
 
     let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -474,8 +510,33 @@ pub(crate) fn parse_porcelain_v2_z(
 
         let mut push_entry = |entry: GitChangedFile| {
             repo_changed_count += 1;
+            if entry.kind == "conflicted" {
+                repo_conflicted_count += 1;
+            } else if entry.kind == "untracked" {
+                repo_untracked_count += 1;
+            } else {
+                if entry.staged {
+                    repo_staged_count += 1;
+                }
+                if entry.unstaged {
+                    repo_unstaged_count += 1;
+                }
+            }
+
             if entry.in_project_subdir {
                 changed_count += 1;
+                if entry.kind == "conflicted" {
+                    conflicted_count += 1;
+                } else if entry.kind == "untracked" {
+                    untracked_count += 1;
+                } else {
+                    if entry.staged {
+                        staged_count += 1;
+                    }
+                    if entry.unstaged {
+                        unstaged_count += 1;
+                    }
+                }
             }
             if collect_files {
                 if files.len() < file_cap {
@@ -588,6 +649,14 @@ pub(crate) fn parse_porcelain_v2_z(
         files,
         changed_count,
         repo_changed_count,
+        staged_count,
+        unstaged_count,
+        untracked_count,
+        conflicted_count,
+        repo_staged_count,
+        repo_unstaged_count,
+        repo_untracked_count,
+        repo_conflicted_count,
         files_truncated,
     }
 }
@@ -804,7 +873,33 @@ fn summary_from_parsed(ctx: &RepoContext, parsed: &ParsedStatus) -> GitSummary {
         repo_state: ctx.repo_state.clone(),
         changed_count: parsed.changed_count,
         repo_changed_count: parsed.repo_changed_count,
+        staged_count: parsed.staged_count,
+        unstaged_count: parsed.unstaged_count,
+        untracked_count: parsed.untracked_count,
+        conflicted_count: parsed.conflicted_count,
+        repo_staged_count: parsed.repo_staged_count,
+        repo_unstaged_count: parsed.repo_unstaged_count,
+        repo_untracked_count: parsed.repo_untracked_count,
+        repo_conflicted_count: parsed.repo_conflicted_count,
         error: None,
+    }
+}
+
+fn query_unpushed_hashes(ctx: &RepoContext, limit: usize) -> Vec<String> {
+    let limit_str = limit.to_string();
+    match run_git_cmd(
+        &ctx.git_exe,
+        &ctx.repo_root,
+        &ctx.env,
+        &["rev-list", "--max-count", &limit_str, "@{u}..HEAD"],
+    ) {
+        Ok(out) if out.exit_code == 0 => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -841,6 +936,7 @@ pub fn inspect_git_snapshot(
                 files: Vec::new(),
                 files_truncated: false,
                 commits: Vec::new(),
+                unpushed_hashes: Vec::new(),
             };
         }
     };
@@ -853,6 +949,7 @@ pub fn inspect_git_snapshot(
                 files: Vec::new(),
                 files_truncated: false,
                 commits: Vec::new(),
+                unpushed_hashes: Vec::new(),
             };
         }
     };
@@ -888,11 +985,19 @@ pub fn inspect_git_snapshot(
         Vec::new()
     };
 
+    let unpushed_hashes =
+        if parsed.head_oid.is_some() && parsed.upstream.is_some() && parsed.ahead > 0 {
+            query_unpushed_hashes(&ctx, limit)
+        } else {
+            Vec::new()
+        };
+
     GitSnapshot {
         summary,
         files: parsed.files,
         files_truncated: parsed.files_truncated,
         commits,
+        unpushed_hashes,
     }
 }
 
@@ -1054,6 +1159,14 @@ mod tests {
         assert_eq!(parsed.stash_count, 3);
         assert_eq!(parsed.repo_changed_count, 6);
         assert_eq!(parsed.changed_count, 5);
+        assert_eq!(parsed.repo_staged_count, 2);
+        assert_eq!(parsed.repo_unstaged_count, 2);
+        assert_eq!(parsed.repo_untracked_count, 1);
+        assert_eq!(parsed.repo_conflicted_count, 1);
+        assert_eq!(parsed.staged_count, 2);
+        assert_eq!(parsed.unstaged_count, 1);
+        assert_eq!(parsed.untracked_count, 1);
+        assert_eq!(parsed.conflicted_count, 1);
         assert!(!parsed.files_truncated);
 
         assert_eq!(parsed.files[0].path, "packages/web/src/中文 文件.ts");
@@ -1195,6 +1308,68 @@ mod tests {
         assert_eq!(commit_files.total_count, 1);
         assert_eq!(commit_files.files[0].path, "hello.txt");
         assert_eq!(commit_files.files[0].status, "A");
+    }
+
+    #[test]
+    fn tracks_staged_partial_and_unpushed_commits_against_upstream() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let env = build_fresh_project_env(&[], &Default::default(), false);
+        let Ok(git_exe) = resolve_git_executable(tmp.path(), &env) else {
+            return;
+        };
+
+        let remote_dir = tmp.path().join("remote.git");
+        let local_dir = tmp.path().join("local");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::create_dir_all(&local_dir).unwrap();
+
+        assert_eq!(
+            run_git_cmd(&git_exe, &remote_dir, &env, &["init", "--bare"])
+                .expect("bare init")
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            run_git_cmd(&git_exe, &local_dir, &env, &["init"])
+                .expect("local init")
+                .exit_code,
+            0
+        );
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["config", "user.email", "dev@example.com"]);
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["config", "user.name", "DevDeck"]);
+
+        std::fs::write(local_dir.join("app.txt"), "v1\n").unwrap();
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["add", "app.txt"]);
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["commit", "-m", "c1"]);
+
+        let remote_str = remote_dir.to_string_lossy().to_string();
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["remote", "add", "origin", &remote_str]);
+        let push1 = run_git_cmd(&git_exe, &local_dir, &env, &["push", "-u", "origin", "HEAD"])
+            .expect("push1");
+        assert_eq!(push1.exit_code, 0);
+
+        // Local commit (not pushed yet) + partially staged file
+        std::fs::write(local_dir.join("app.txt"), "v2\n").unwrap();
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["add", "app.txt"]);
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["commit", "-m", "c2 local"]);
+
+        std::fs::write(local_dir.join("app.txt"), "v3 staged\n").unwrap();
+        let _ = run_git_cmd(&git_exe, &local_dir, &env, &["add", "app.txt"]);
+        std::fs::write(local_dir.join("app.txt"), "v3 unstaged\n").unwrap();
+
+        let snap = inspect_git_snapshot(&local_dir, &[], &Default::default(), true, Some(20));
+        assert_eq!(snap.summary.ahead, 1);
+        assert_eq!(snap.summary.staged_count, 1);
+        assert_eq!(snap.summary.unstaged_count, 1);
+        assert_eq!(snap.unpushed_hashes.len(), 1);
+        assert_eq!(snap.unpushed_hashes[0], snap.commits[0].hash);
+
+        // Push local commit -> unpushed_hashes becomes empty
+        let push2 = run_git_cmd(&git_exe, &local_dir, &env, &["push"]).expect("push2");
+        assert_eq!(push2.exit_code, 0);
+        let snap_after = inspect_git_snapshot(&local_dir, &[], &Default::default(), true, Some(20));
+        assert_eq!(snap_after.summary.ahead, 0);
+        assert!(snap_after.unpushed_hashes.is_empty());
     }
 
     #[test]

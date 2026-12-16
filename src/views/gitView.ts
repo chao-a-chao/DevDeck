@@ -31,6 +31,16 @@ const REPO_STATE_LABELS: Record<string, string> = {
   bisecting: "二分定位中",
 };
 
+type GitSectionKind = "conflicted" | "staged" | "unstaged";
+type GitStageFilter = "all" | "staged" | "unstaged" | "untracked" | "conflicted";
+
+interface GitFileSection {
+  kind: GitSectionKind;
+  title: string;
+  hint: string;
+  files: GitChangedFile[];
+}
+
 function createSvgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
   attrs?: Record<string, string | number>
@@ -175,16 +185,111 @@ function fileBadgeCode(file: GitChangedFile): string {
   return "M";
 }
 
+function kindFromStatusCode(code: string): GitFileKind {
+  switch (code) {
+    case "A":
+      return "added";
+    case "D":
+      return "deleted";
+    case "R":
+    case "C":
+      return "renamed";
+    case "U":
+      return "conflicted";
+    case "?":
+      return "untracked";
+    default:
+      return "modified";
+  }
+}
+
+function projectFileForSection(file: GitChangedFile, section: GitSectionKind): GitChangedFile {
+  if (section === "staged") {
+    return {
+      ...file,
+      kind: kindFromStatusCode(file.indexStatus),
+    };
+  }
+  if (section === "unstaged" && file.kind !== "untracked") {
+    return {
+      ...file,
+      kind: kindFromStatusCode(file.worktreeStatus),
+    };
+  }
+  return file;
+}
+
+function buildFileSections(files: GitChangedFile[], filter: GitStageFilter): GitFileSection[] {
+  const conflicted: GitChangedFile[] = [];
+  const staged: GitChangedFile[] = [];
+  const unstaged: GitChangedFile[] = [];
+
+  for (const file of files) {
+    if (file.kind === "conflicted") {
+      if (filter === "all" || filter === "conflicted") {
+        conflicted.push(file);
+      }
+      continue;
+    }
+    if (file.kind === "untracked") {
+      if (filter === "all" || filter === "untracked") {
+        unstaged.push(file);
+      }
+      continue;
+    }
+    if (file.staged && (filter === "all" || filter === "staged")) {
+      staged.push(projectFileForSection(file, "staged"));
+    }
+    if (file.unstaged && (filter === "all" || filter === "unstaged")) {
+      unstaged.push(projectFileForSection(file, "unstaged"));
+    }
+  }
+
+  const sections: GitFileSection[] = [];
+  if (conflicted.length > 0) {
+    sections.push({
+      kind: "conflicted",
+      title: "合并冲突",
+      hint: "需先解决冲突",
+      files: conflicted,
+    });
+  }
+  if (staged.length > 0) {
+    sections.push({
+      kind: "staged",
+      title: "已暂存 · 待 commit",
+      hint: "已 git add",
+      files: staged,
+    });
+  }
+  if (unstaged.length > 0) {
+    sections.push({
+      kind: "unstaged",
+      title: filter === "untracked" ? "未跟踪 · 待 add" : "未暂存 · 待 add",
+      hint: "尚未 git add",
+      files: unstaged,
+    });
+  }
+  return sections;
+}
+
+function isPartiallyStaged(file: GitChangedFile): boolean {
+  return file.staged && file.unstaged && file.kind !== "conflicted" && file.kind !== "untracked";
+}
+
 function fileStatusTooltip(file: GitChangedFile): string {
   if (file.kind === "untracked") {
     return "未跟踪的新文件（尚未 git add）";
   }
   const parts: string[] = [];
   if (file.staged) {
-    parts.push(`暂存区: ${statusCodeLabel(file.indexStatus)}`);
+    parts.push(`已暂存 (git add): ${statusCodeLabel(file.indexStatus)}`);
   }
   if (file.unstaged) {
-    parts.push(`工作区: ${statusCodeLabel(file.worktreeStatus)}`);
+    parts.push(`未暂存 (工作区): ${statusCodeLabel(file.worktreeStatus)}`);
+  }
+  if (isPartiallyStaged(file)) {
+    parts.push("部分暂存：暂存后工作区又有新修改");
   }
   if (file.origPath) {
     parts.push(`原路径: ${file.origPath}`);
@@ -223,6 +328,7 @@ function buildSnapshotFingerprint(projectId: string, allBranches: boolean, snap:
     s.availability,
     s.head ?? "",
     s.headOid ?? "",
+    s.upstream ?? "",
     s.detached ? "1" : "0",
     s.ahead,
     s.behind,
@@ -230,18 +336,27 @@ function buildSnapshotFingerprint(projectId: string, allBranches: boolean, snap:
     s.repoState ?? "",
     s.changedCount,
     s.repoChangedCount,
+    s.stagedCount,
+    s.unstagedCount,
+    s.untrackedCount,
+    s.conflictedCount,
+    s.repoStagedCount,
+    s.repoUnstagedCount,
+    s.repoUntrackedCount,
+    s.repoConflictedCount,
     snap.files.length,
     snap.commits.length,
+    snap.unpushedHashes.join(","),
     fileSig,
     commitSig,
   ].join("#");
 }
 
-function collectFolderKeys(nodes: GitTreeNode[], out: Set<string>): void {
+function collectFolderKeys(nodes: GitTreeNode[], out: Set<string>, prefix = ""): void {
   for (const n of nodes) {
     if (n.type === "folder") {
-      out.add(n.key);
-      collectFolderKeys(n.children, out);
+      out.add(prefix ? `${prefix}${n.key}` : n.key);
+      collectFolderKeys(n.children, out, prefix);
     }
   }
 }
@@ -269,6 +384,7 @@ export class GitView {
   private filesBodyEl = byId("git-files-body");
   private filesFooterEl = byId("git-files-footer");
 
+  private syncStatusChipEl = byId("git-sync-status-chip");
   private repoStateChipEl = byId("git-repo-state-chip");
   private branchScopeGroupEl = byId("git-branch-scope-group");
   private refreshBtnEl = byId<HTMLButtonElement>("btn-git-refresh");
@@ -287,9 +403,11 @@ export class GitView {
   private currentSnapshot: GitSnapshot | null = null;
   private lastFingerprint: string | null = null;
   private fileFilterQuery = "";
+  private stageFilter: GitStageFilter = "all";
   private onlyProjectSubdir = true;
   private selectedCommitHash: string | null = null;
   private collapsedFoldersByProject = new Map<string, Set<string>>();
+  private collapsedSectionsByProject = new Map<string, Set<GitSectionKind>>();
 
   private reqSeq = 0;
   private commitFilesReqSeq = 0;
@@ -373,15 +491,18 @@ export class GitView {
       if (!this.currentProjectId || !this.currentSnapshot) return;
       const visibleFiles = this.getFilteredFiles();
       const stripPrefix = this.getActiveStripPrefix();
-      const tree = buildCompactFileTree(visibleFiles, stripPrefix);
+      const sections = buildFileSections(visibleFiles, this.stageFilter);
       const allKeys = new Set<string>();
-      collectFolderKeys(tree, allKeys);
+      for (const sec of sections) {
+        const tree = buildCompactFileTree(sec.files, stripPrefix);
+        collectFolderKeys(tree, allKeys, `${sec.kind}::`);
+      }
       if (allKeys.size === 0) return;
 
       const collapsed = this.getCollapsedSet(this.currentProjectId);
       const allCollapsed = Array.from(allKeys).every((k) => collapsed.has(k));
       if (allCollapsed) {
-        collapsed.clear();
+        for (const k of allKeys) collapsed.delete(k);
       } else {
         for (const k of allKeys) collapsed.add(k);
       }
@@ -415,6 +536,16 @@ export class GitView {
     // Event delegation on changed-files tree/list
     this.filesBodyEl.addEventListener("click", (ev) => {
       void this.handleFilesClick(ev);
+    });
+
+    // Interactive stage filter pills in footer
+    this.filesFooterEl.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-stage-filter]");
+      if (!btn || btn.disabled) return;
+      const raw = btn.dataset.stageFilter as GitStageFilter | undefined;
+      if (!raw) return;
+      this.stageFilter = this.stageFilter === raw ? "all" : raw;
+      this.renderFilesPane();
     });
 
     // Event delegation on commit graph rows
@@ -489,6 +620,7 @@ export class GitView {
       this.lastFingerprint = null;
       this.onlyProjectSubdir = true;
       this.fileFilterQuery = "";
+      this.stageFilter = "all";
       this.fileSearchEl.value = "";
       this.closeCommitDrawer();
       this.renderHeaderGitPill(null);
@@ -627,13 +759,25 @@ export class GitView {
       }
 
       if (manualToast && snapshot.summary.availability === "ok") {
+        const s = snapshot.summary;
+        const st = this.onlyProjectSubdir ? s.stagedCount : s.repoStagedCount;
+        const un =
+          (this.onlyProjectSubdir ? s.unstagedCount : s.repoUnstagedCount) +
+          (this.onlyProjectSubdir ? s.untrackedCount : s.repoUntrackedCount);
+        const toastParts = [this.formatBranchDisplay(s)];
+        if (st > 0 || un > 0) {
+          toastParts.push(`已暂存 ${st} / 未暂存 ${un}`);
+        } else {
+          toastParts.push("工作区干净");
+        }
+        if (s.ahead > 0) toastParts.push(`↑${s.ahead} 待推送`);
         showToast(
           {
             kind: "success",
             title: "Git 状态已刷新",
-            message: `${this.formatBranchDisplay(snapshot.summary)} · ${snapshot.summary.changedCount} 个改动文件`,
+            message: toastParts.join(" · "),
           },
-          2000
+          2200
         );
       }
     } catch (err) {
@@ -662,11 +806,19 @@ export class GitView {
     if (!summary || summary.availability !== "ok") {
       this.gitPillEl.classList.add("is-hidden");
       this.subtabGitCountEl.classList.add("is-hidden");
+      delete this.subtabGitCountEl.dataset.gitBadge;
       return;
     }
 
     const branchText = this.formatBranchDisplay(summary);
     const displayCount = this.onlyProjectSubdir ? summary.changedCount : summary.repoChangedCount;
+    const stagedCount = this.onlyProjectSubdir ? summary.stagedCount : summary.repoStagedCount;
+    const unstagedCount = this.onlyProjectSubdir ? summary.unstagedCount : summary.repoUnstagedCount;
+    const untrackedCount = this.onlyProjectSubdir ? summary.untrackedCount : summary.repoUntrackedCount;
+    const conflictedCount = this.onlyProjectSubdir
+      ? summary.conflictedCount
+      : summary.repoConflictedCount;
+    const unstagedTotal = unstagedCount + untrackedCount;
 
     const frag = document.createDocumentFragment();
     const glyphWrap = createEl("span", { className: "git-pill-glyph" });
@@ -692,15 +844,6 @@ export class GitView {
     frag.appendChild(glyphWrap);
     frag.appendChild(createEl("span", { className: "git-pill-branch", text: branchText }));
 
-    if (summary.ahead > 0 || summary.behind > 0) {
-      const syncParts: string[] = [];
-      if (summary.ahead > 0) syncParts.push(`↑${summary.ahead}`);
-      if (summary.behind > 0) syncParts.push(`↓${summary.behind}`);
-      frag.appendChild(
-        createEl("span", { className: "git-pill-sync", text: syncParts.join(" ") })
-      );
-    }
-
     if (summary.repoState) {
       frag.appendChild(
         createEl("span", {
@@ -710,29 +853,95 @@ export class GitView {
       );
     }
 
-    if (displayCount > 0) {
+    if (conflictedCount > 0) {
       frag.appendChild(
-        createEl("span", { className: "git-pill-dirty", text: `${displayCount}` })
+        createEl("span", {
+          className: "git-pill-chip is-conflict",
+          text: `冲突 ${conflictedCount}`,
+        })
+      );
+    }
+
+    if (stagedCount > 0) {
+      frag.appendChild(
+        createEl("span", {
+          className: "git-pill-chip is-staged",
+          text: `暂存 ${stagedCount}`,
+        })
+      );
+    }
+
+    if (unstagedTotal > 0) {
+      frag.appendChild(
+        createEl("span", {
+          className: "git-pill-chip is-unstaged",
+          text: `未暂存 ${unstagedTotal}`,
+        })
+      );
+    }
+
+    if (summary.ahead > 0) {
+      frag.appendChild(
+        createEl("span", {
+          className: "git-pill-chip is-ahead",
+          text: `↑${summary.ahead}`,
+        })
+      );
+    }
+
+    if (summary.behind > 0) {
+      frag.appendChild(
+        createEl("span", {
+          className: "git-pill-chip is-behind",
+          text: `↓${summary.behind}`,
+        })
       );
     }
 
     this.gitPillEl.replaceChildren(frag);
     this.gitPillEl.classList.remove("is-hidden");
     this.gitPillEl.classList.toggle("is-dirty", displayCount > 0);
+    this.gitPillEl.classList.toggle("has-staged", stagedCount > 0);
+    this.gitPillEl.classList.toggle("has-ahead", summary.ahead > 0);
+
+    const statusDescParts: string[] = [];
+    if (conflictedCount > 0) statusDescParts.push(`冲突 ${conflictedCount}`);
+    if (stagedCount > 0) statusDescParts.push(`已暂存(已 add) ${stagedCount}`);
+    if (unstagedCount > 0) statusDescParts.push(`未暂存 ${unstagedCount}`);
+    if (untrackedCount > 0) statusDescParts.push(`未跟踪 ${untrackedCount}`);
+    const syncDescParts: string[] = [];
+    if (summary.ahead > 0) syncDescParts.push(`本地领先 ${summary.ahead} 个提交（待 push）`);
+    if (summary.behind > 0) syncDescParts.push(`落后远端 ${summary.behind} 个提交（待 pull）`);
+
     this.gitPillEl.title = [
       `分支: ${branchText}`,
-      summary.upstream ? `跟踪: ${summary.upstream}` : null,
-      displayCount > 0 ? `未提交改动: ${displayCount} 个文件` : "工作区干净",
+      summary.upstream ? `上游: ${summary.upstream}` : null,
+      statusDescParts.length > 0 ? statusDescParts.join(" · ") : "工作区干净",
+      syncDescParts.length > 0 ? syncDescParts.join(" · ") : null,
       "点击切换 Git 状态视图",
     ]
       .filter(Boolean)
       .join(" · ");
 
-    if (displayCount > 0) {
+    if (conflictedCount > 0) {
       this.subtabGitCountEl.textContent = String(displayCount);
+      this.subtabGitCountEl.dataset.gitBadge = "conflict";
+      this.subtabGitCountEl.classList.remove("is-hidden");
+    } else if (stagedCount > 0) {
+      this.subtabGitCountEl.textContent = String(displayCount);
+      this.subtabGitCountEl.dataset.gitBadge = "staged";
+      this.subtabGitCountEl.classList.remove("is-hidden");
+    } else if (displayCount > 0) {
+      this.subtabGitCountEl.textContent = String(displayCount);
+      this.subtabGitCountEl.dataset.gitBadge = "unstaged";
+      this.subtabGitCountEl.classList.remove("is-hidden");
+    } else if (summary.ahead > 0) {
+      this.subtabGitCountEl.textContent = `↑${summary.ahead}`;
+      this.subtabGitCountEl.dataset.gitBadge = "ahead";
       this.subtabGitCountEl.classList.remove("is-hidden");
     } else {
       this.subtabGitCountEl.classList.add("is-hidden");
+      delete this.subtabGitCountEl.dataset.gitBadge;
     }
   }
 
@@ -800,8 +1009,46 @@ export class GitView {
       this.repoStateChipEl.classList.add("is-hidden");
     }
 
+    this.renderGraphSyncStatusChip(snapshot.summary);
     this.renderFilesPane();
     this.renderGraphPane(snapshot);
+  }
+
+  private renderGraphSyncStatusChip(summary: GitSummary): void {
+    const el = this.syncStatusChipEl;
+    if (summary.upstream) {
+      if (summary.ahead > 0 && summary.behind > 0) {
+        el.textContent = `↑${summary.ahead} 待推送 · ↓${summary.behind} 待拉取`;
+        el.dataset.syncState = "diverged";
+        el.title = `本地分支领先 ${summary.upstream} ${summary.ahead} 个提交，同时落后 ${summary.behind} 个提交`;
+      } else if (summary.ahead > 0) {
+        el.textContent = `↑${summary.ahead} 本地待推送`;
+        el.dataset.syncState = "ahead";
+        el.title = `本地已 git commit ${summary.ahead} 个提交，尚未 git push 到 ${summary.upstream}`;
+      } else if (summary.behind > 0) {
+        el.textContent = `↓${summary.behind} 远端有更新`;
+        el.dataset.syncState = "behind";
+        el.title = `${summary.upstream} 领先本地 ${summary.behind} 个提交，可执行 git pull 同步`;
+      } else {
+        el.textContent = "✓ 已同步远端";
+        el.dataset.syncState = "synced";
+        el.title = `当前分支提交已与 ${summary.upstream} 完全同步`;
+      }
+      el.classList.remove("is-hidden");
+      return;
+    }
+
+    if (summary.headOid) {
+      el.textContent = "仅本地分支";
+      el.dataset.syncState = "local";
+      el.title = "当前分支尚未关联上游远端分支（可执行 git push -u 绑定）";
+      el.classList.remove("is-hidden");
+    } else {
+      el.textContent = "尚无提交";
+      el.dataset.syncState = "unborn";
+      el.title = "当前仓库尚无 commit 记录";
+      el.classList.remove("is-hidden");
+    }
   }
 
   private getActiveStripPrefix(): string {
@@ -823,12 +1070,28 @@ export class GitView {
     const scoped = this.getScopedFiles();
     if (!this.fileFilterQuery) return scoped;
     const q = this.fileFilterQuery;
-    return scoped.filter(
-      (f) =>
+    return scoped.filter((f) => {
+      if (
         f.path.toLowerCase().includes(q) ||
         (f.origPath && f.origPath.toLowerCase().includes(q)) ||
         fileBadgeCode(f).toLowerCase() === q
-    );
+      ) {
+        return true;
+      }
+      if ((q === "已暂存" || q === "暂存" || q === "staged" || q === "已add") && f.staged) {
+        return true;
+      }
+      if ((q === "未暂存" || q === "unstaged" || q === "未add") && f.unstaged && f.kind !== "untracked") {
+        return true;
+      }
+      if ((q === "未跟踪" || q === "untracked") && f.kind === "untracked") {
+        return true;
+      }
+      if ((q === "冲突" || q === "conflicted") && f.kind === "conflicted") {
+        return true;
+      }
+      return false;
+    });
   }
 
   private getCollapsedSet(projectId: string): Set<string> {
@@ -840,21 +1103,53 @@ export class GitView {
     return set;
   }
 
+  private getCollapsedSectionsSet(projectId: string): Set<GitSectionKind> {
+    let set = this.collapsedSectionsByProject.get(projectId);
+    if (!set) {
+      set = new Set<GitSectionKind>();
+      this.collapsedSectionsByProject.set(projectId, set);
+    }
+    return set;
+  }
+
+  private buildFooterFilterPill(
+    filter: Exclude<GitStageFilter, "all">,
+    label: string,
+    count: number
+  ): HTMLButtonElement {
+    const active = this.stageFilter === filter;
+    const btn = createEl("button", {
+      className: `git-footer-pill${count > 0 ? " has-count" : ""}${active ? " is-active" : ""}`,
+      attrs: {
+        type: "button",
+        "data-stage-filter": filter,
+        "aria-pressed": String(active),
+        title:
+          count > 0
+            ? active
+              ? `当前仅显示「${label}」，点击恢复显示全部`
+              : `点击仅筛选「${label}」文件`
+            : `当前无${label}文件`,
+      },
+    });
+    if (count === 0 && !active) {
+      btn.disabled = true;
+    }
+    btn.appendChild(createEl("span", { className: "git-footer-dot", attrs: { "aria-hidden": "true" } }));
+    btn.appendChild(createEl("span", { className: "git-footer-pill-label", text: label }));
+    btn.appendChild(createEl("span", { className: "git-footer-pill-num", text: String(count) }));
+    return btn;
+  }
+
   private renderFilesPane(): void {
     const snap = this.currentSnapshot;
     if (!snap || snap.summary.availability !== "ok") return;
 
     const prevScrollTop = this.filesBodyEl.scrollTop;
     const scoped = this.getScopedFiles();
-    const filtered = this.getFilteredFiles();
     const stripPrefix = this.getActiveStripPrefix();
 
-    this.filesCountEl.textContent =
-      filtered.length === scoped.length
-        ? String(scoped.length)
-        : `${filtered.length} / ${scoped.length}`;
-
-    // Footer breakdown counts
+    // Footer breakdown counts across scoped files
     let stagedCount = 0;
     let unstagedCount = 0;
     let untrackedCount = 0;
@@ -868,13 +1163,38 @@ export class GitView {
       }
     }
 
+    // Automatically reset stage filter if the filtered bucket became empty after git add/commit
+    if (
+      (this.stageFilter === "staged" && stagedCount === 0) ||
+      (this.stageFilter === "unstaged" && unstagedCount === 0) ||
+      (this.stageFilter === "untracked" && untrackedCount === 0) ||
+      (this.stageFilter === "conflicted" && conflictedCount === 0)
+    ) {
+      this.stageFilter = "all";
+    }
+
+    const filtered = this.getFilteredFiles();
+    const sections = buildFileSections(filtered, this.stageFilter);
+
+    const visibleUniquePaths = new Set<string>();
+    for (const sec of sections) {
+      for (const f of sec.files) visibleUniquePaths.add(f.path);
+    }
+
+    this.filesCountEl.textContent =
+      visibleUniquePaths.size === scoped.length
+        ? String(scoped.length)
+        : `${visibleUniquePaths.size} / ${scoped.length}`;
+
     const footerFrag = document.createDocumentFragment();
-    const statsParts: string[] = [];
-    if (conflictedCount > 0) statsParts.push(`冲突 ${conflictedCount}`);
-    statsParts.push(`暂存 ${stagedCount}`);
-    statsParts.push(`未暂存 ${unstagedCount}`);
-    statsParts.push(`未跟踪 ${untrackedCount}`);
-    footerFrag.appendChild(createEl("span", { text: statsParts.join(" · ") }));
+    const pillsWrap = createEl("div", { className: "git-footer-pills" });
+    if (conflictedCount > 0) {
+      pillsWrap.appendChild(this.buildFooterFilterPill("conflicted", "冲突", conflictedCount));
+    }
+    pillsWrap.appendChild(this.buildFooterFilterPill("staged", "已暂存", stagedCount));
+    pillsWrap.appendChild(this.buildFooterFilterPill("unstaged", "未暂存", unstagedCount));
+    pillsWrap.appendChild(this.buildFooterFilterPill("untracked", "未跟踪", untrackedCount));
+    footerFrag.appendChild(pillsWrap);
 
     const rightMeta: string[] = [];
     if (snap.summary.stashCount > 0) {
@@ -891,98 +1211,272 @@ export class GitView {
     this.filesFooterEl.replaceChildren(footerFrag);
 
     if (scoped.length === 0) {
-      const cleanBox = createEl("div", { className: "git-clean-state" });
-      cleanBox.appendChild(createEl("span", { className: "git-clean-check", text: "✓" }));
-      cleanBox.appendChild(
-        createEl("div", {
-          className: "git-clean-title",
-          text: "工作区非常干净",
-        })
-      );
-      cleanBox.appendChild(
-        createEl("div", {
-          className: "git-clean-desc",
-          text:
-            snap.summary.subdirPrefix && this.onlyProjectSubdir && snap.summary.repoChangedCount > 0
-              ? `当前子目录无改动（仓库其他目录有 ${snap.summary.repoChangedCount} 处改动，可点击上方切换查看全仓）`
-              : "当前没有未提交的文件改动或未跟踪文件",
-        })
-      );
-      this.filesBodyEl.replaceChildren(cleanBox);
+      this.renderCleanFilesState(snap);
       return;
     }
 
-    if (filtered.length === 0) {
+    if (sections.length === 0) {
       const emptyFilter = createEl("div", {
         className: "git-clean-state",
       });
       emptyFilter.appendChild(
         createEl("div", {
           className: "git-clean-desc",
-          text: `没有匹配「${this.fileSearchEl.value.trim()}」的改动文件`,
+          text: this.fileSearchEl.value.trim()
+            ? `没有匹配「${this.fileSearchEl.value.trim()}」的改动文件`
+            : "当前筛选条件下没有改动文件",
         })
       );
       this.filesBodyEl.replaceChildren(emptyFilter);
       return;
     }
 
+    const collapsedFolders = this.currentProjectId
+      ? this.getCollapsedSet(this.currentProjectId)
+      : new Set<string>();
+    const collapsedSections = this.currentProjectId
+      ? this.getCollapsedSectionsSet(this.currentProjectId)
+      : new Set<GitSectionKind>();
+    const forceExpand = Boolean(this.fileFilterQuery) || this.stageFilter !== "all";
+
     const frag = document.createDocumentFragment();
-    if (store.uiState.gitViewMode === "flat") {
-      const sorted = [...filtered].sort((a, b) =>
-        formatDisplayPath(a.path, stripPrefix).localeCompare(
-          formatDisplayPath(b.path, stripPrefix),
-          undefined,
-          { sensitivity: "base", numeric: true }
-        )
-      );
-      for (const file of sorted) {
-        const displayPath = formatDisplayPath(file.path, stripPrefix);
-        const lastSlash = displayPath.lastIndexOf("/");
-        const fileName = lastSlash >= 0 ? displayPath.slice(lastSlash + 1) : displayPath;
-        const dirPart = lastSlash >= 0 ? displayPath.slice(0, lastSlash) : "";
-        frag.appendChild(this.buildFileRowEl(file, fileName, dirPart, 0));
+    const allFolderKeys = new Set<string>();
+
+    for (const section of sections) {
+      const sectionCollapsed = !forceExpand && collapsedSections.has(section.kind);
+      const secWrap = createEl("div", {
+        className: `git-stage-section${sectionCollapsed ? " is-collapsed" : ""}`,
+        attrs: { "data-stage-section": section.kind },
+      });
+
+      secWrap.appendChild(this.buildSectionHeaderEl(section, sectionCollapsed));
+
+      if (!sectionCollapsed) {
+        const secBody = createEl("div", { className: "git-stage-section-body" });
+        const secBodyFrag = document.createDocumentFragment();
+
+        if (store.uiState.gitViewMode === "flat") {
+          const sorted = [...section.files].sort((a, b) =>
+            formatDisplayPath(a.path, stripPrefix).localeCompare(
+              formatDisplayPath(b.path, stripPrefix),
+              undefined,
+              { sensitivity: "base", numeric: true }
+            )
+          );
+          for (const file of sorted) {
+            const displayPath = formatDisplayPath(file.path, stripPrefix);
+            const lastSlash = displayPath.lastIndexOf("/");
+            const fileName = lastSlash >= 0 ? displayPath.slice(lastSlash + 1) : displayPath;
+            const dirPart = lastSlash >= 0 ? displayPath.slice(0, lastSlash) : "";
+            secBodyFrag.appendChild(this.buildFileRowEl(file, section.kind, fileName, dirPart, 0));
+          }
+        } else {
+          const tree = buildCompactFileTree(section.files, stripPrefix);
+          const keyPrefix = `${section.kind}::`;
+          collectFolderKeys(tree, allFolderKeys, keyPrefix);
+          this.appendTreeNodes(
+            secBodyFrag,
+            tree,
+            section.kind,
+            keyPrefix,
+            0,
+            collapsedFolders,
+            forceExpand
+          );
+        }
+
+        secBody.appendChild(secBodyFrag);
+        secWrap.appendChild(secBody);
+      } else if (store.uiState.gitViewMode === "tree") {
+        const tree = buildCompactFileTree(section.files, stripPrefix);
+        collectFolderKeys(tree, allFolderKeys, `${section.kind}::`);
       }
-    } else {
-      const tree = buildCompactFileTree(filtered, stripPrefix);
-      const collapsed = this.currentProjectId
-        ? this.getCollapsedSet(this.currentProjectId)
-        : new Set<string>();
-      const forceExpand = Boolean(this.fileFilterQuery);
-      const allKeys = new Set<string>();
-      collectFolderKeys(tree, allKeys);
+
+      frag.appendChild(secWrap);
+    }
+
+    if (store.uiState.gitViewMode === "tree") {
       const allCollapsed =
-        !forceExpand && allKeys.size > 0 && Array.from(allKeys).every((k) => collapsed.has(k));
+        !forceExpand &&
+        allFolderKeys.size > 0 &&
+        Array.from(allFolderKeys).every((k) => collapsedFolders.has(k));
       this.toggleExpandBtnEl.replaceChildren(createToggleExpandAllSvg(allCollapsed));
       this.toggleExpandBtnEl.title = allCollapsed ? "全部展开目录" : "全部折叠目录";
-      this.appendTreeNodes(frag, tree, 0, collapsed, forceExpand);
     }
 
     this.filesBodyEl.replaceChildren(frag);
     this.filesBodyEl.scrollTop = prevScrollTop;
   }
 
+  private renderCleanFilesState(snap: GitSnapshot): void {
+    const s = snap.summary;
+    const cleanBox = createEl("div", { className: "git-clean-state" });
+
+    if (s.subdirPrefix && this.onlyProjectSubdir && s.repoChangedCount > 0) {
+      cleanBox.appendChild(createEl("span", { className: "git-clean-check", text: "✓" }));
+      cleanBox.appendChild(createEl("div", { className: "git-clean-title", text: "当前子目录工作区干净" }));
+      const repoUnstaged = s.repoUnstagedCount + s.repoUntrackedCount;
+      cleanBox.appendChild(
+        createEl("div", {
+          className: "git-clean-desc",
+          text: `仓库其他目录有 ${s.repoChangedCount} 处改动（已暂存 ${s.repoStagedCount} · 未暂存 ${repoUnstaged}），可点击上方切换查看全仓`,
+        })
+      );
+      this.filesBodyEl.replaceChildren(cleanBox);
+      return;
+    }
+
+    if (s.ahead > 0) {
+      cleanBox.appendChild(createEl("span", { className: "git-clean-check is-ahead", text: "↑" }));
+      cleanBox.appendChild(
+        createEl("div", {
+          className: "git-clean-title",
+          text: "改动已全部 commit",
+        })
+      );
+      cleanBox.appendChild(
+        createEl("div", {
+          className: "git-clean-desc",
+          text: `当前工作区干净，本地领先 ${s.upstream ?? "远端"} ${s.ahead} 个提交，尚未 git push`,
+        })
+      );
+      const chips = createEl("div", { className: "git-clean-chips" });
+      chips.appendChild(
+        createEl("span", {
+          className: "git-clean-pill is-ahead",
+          text: `↑${s.ahead} 待推送`,
+        })
+      );
+      if (s.behind > 0) {
+        chips.appendChild(
+          createEl("span", {
+            className: "git-clean-pill is-behind",
+            text: `↓${s.behind} 待拉取`,
+          })
+        );
+      }
+      cleanBox.appendChild(chips);
+      this.filesBodyEl.replaceChildren(cleanBox);
+      return;
+    }
+
+    if (s.behind > 0) {
+      cleanBox.appendChild(createEl("span", { className: "git-clean-check is-behind", text: "↓" }));
+      cleanBox.appendChild(
+        createEl("div", {
+          className: "git-clean-title",
+          text: "工作区干净 · 远端有新提交",
+        })
+      );
+      cleanBox.appendChild(
+        createEl("div", {
+          className: "git-clean-desc",
+          text: `本地无未提交改动，${s.upstream ?? "远端"} 领先本地 ${s.behind} 个提交（待 git pull）`,
+        })
+      );
+      this.filesBodyEl.replaceChildren(cleanBox);
+      return;
+    }
+
+    cleanBox.appendChild(createEl("span", { className: "git-clean-check", text: "✓" }));
+    cleanBox.appendChild(
+      createEl("div", {
+        className: "git-clean-title",
+        text: s.upstream ? "工作区干净 · 已同步远端" : "工作区非常干净",
+      })
+    );
+    cleanBox.appendChild(
+      createEl("div", {
+        className: "git-clean-desc",
+        text: s.upstream
+          ? `当前没有未提交改动，本地提交已与 ${s.upstream} 保持一致`
+          : "当前没有未提交的文件改动或未跟踪文件",
+      })
+    );
+    this.filesBodyEl.replaceChildren(cleanBox);
+  }
+
+  private buildSectionHeaderEl(section: GitFileSection, isCollapsed: boolean): HTMLElement {
+    const btn = createEl("button", {
+      className: `git-section-header${isCollapsed ? " is-collapsed" : ""}`,
+      attrs: {
+        type: "button",
+        "aria-expanded": String(!isCollapsed),
+        "data-git-action": "toggle-section",
+        "data-section-kind": section.kind,
+        title: `${section.title}（${section.files.length} 个文件，点击${isCollapsed ? "展开" : "收起"}）`,
+      },
+    });
+
+    const caret = createEl("span", { className: "git-tree-caret" });
+    caret.appendChild(createChevronSvg());
+    btn.appendChild(caret);
+
+    btn.appendChild(
+      createEl("span", {
+        className: "git-section-dot",
+        attrs: { "aria-hidden": "true" },
+      })
+    );
+
+    btn.appendChild(
+      createEl("span", {
+        className: "git-section-title",
+        text: section.title,
+      })
+    );
+
+    btn.appendChild(
+      createEl("span", {
+        className: "git-section-hint",
+        text: section.hint,
+      })
+    );
+
+    btn.appendChild(
+      createEl("span", {
+        className: "git-section-count",
+        text: String(section.files.length),
+      })
+    );
+
+    return btn;
+  }
+
   private appendTreeNodes(
     parent: DocumentFragment,
     nodes: GitTreeNode[],
+    sectionKind: GitSectionKind,
+    keyPrefix: string,
     depth: number,
     collapsed: Set<string>,
     forceExpand: boolean
   ): void {
     for (const node of nodes) {
       if (node.type === "folder") {
-        const isCollapsed = !forceExpand && collapsed.has(node.key);
-        parent.appendChild(this.buildFolderRowEl(node, depth, isCollapsed));
+        const scopedKey = `${keyPrefix}${node.key}`;
+        const isCollapsed = !forceExpand && collapsed.has(scopedKey);
+        parent.appendChild(this.buildFolderRowEl(node, scopedKey, depth, isCollapsed));
         if (!isCollapsed) {
-          this.appendTreeNodes(parent, node.children, depth + 1, collapsed, forceExpand);
+          this.appendTreeNodes(
+            parent,
+            node.children,
+            sectionKind,
+            keyPrefix,
+            depth + 1,
+            collapsed,
+            forceExpand
+          );
         }
       } else {
-        parent.appendChild(this.buildFileRowEl(node.file, node.name, "", depth));
+        parent.appendChild(this.buildFileRowEl(node.file, sectionKind, node.name, "", depth));
       }
     }
   }
 
   private buildFolderRowEl(
     folder: GitTreeFolderNode,
+    scopedFolderKey: string,
     depth: number,
     isCollapsed: boolean
   ): HTMLElement {
@@ -993,7 +1487,7 @@ export class GitView {
         role: "treeitem",
         "aria-expanded": String(!isCollapsed),
         "data-git-action": "toggle-folder",
-        "data-folder-key": folder.key,
+        "data-folder-key": scopedFolderKey,
         style: `--tree-depth: ${depth}`,
         title: `${folder.key}（${isCollapsed ? "点击展开" : "点击收起"} · ${folder.fileCount} 个改动文件）`,
       },
@@ -1027,20 +1521,29 @@ export class GitView {
 
   private buildFileRowEl(
     file: GitChangedFile,
+    sectionKind: GitSectionKind,
     fileName: string,
     flatDirPath: string,
     depth: number
   ): HTMLElement {
+    const partial = isPartiallyStaged(file);
+    const stageAttr =
+      sectionKind === "unstaged" && file.kind === "untracked" ? "untracked" : sectionKind;
+
     const row = createEl("div", {
       className: "git-tree-row git-file-row",
       attrs: {
         role: "treeitem",
         "data-kind": file.kind,
+        "data-stage": stageAttr,
         "data-repo-path": file.path,
         style: `--tree-depth: ${depth}`,
         title: `${file.path}\n${fileStatusTooltip(file)}`,
       },
     });
+    if (partial) {
+      row.dataset.partial = "true";
+    }
 
     const main = createEl("div", { className: "git-file-main" });
 
@@ -1114,14 +1617,29 @@ export class GitView {
 
     right.appendChild(actions);
 
-    if (file.staged) {
-      right.appendChild(
-        createEl("span", {
-          className: "git-staged-dot",
-          attrs: { title: "包含已暂存 (Staged) 改动" },
-        })
-      );
-    }
+    const stageLabel =
+      sectionKind === "conflicted"
+        ? "冲突"
+        : sectionKind === "staged"
+          ? partial
+            ? "部分add"
+            : "已add"
+          : file.kind === "untracked"
+            ? "未跟踪"
+            : partial
+              ? "另有改动"
+              : "未add";
+
+    right.appendChild(
+      createEl("span", {
+        className: "git-stage-tag",
+        text: stageLabel,
+        attrs: {
+          "data-stage": stageAttr,
+          title: fileStatusTooltip(file),
+        },
+      })
+    );
 
     right.appendChild(
       createEl("span", {
@@ -1129,6 +1647,7 @@ export class GitView {
         text: fileBadgeCode(file),
         attrs: {
           "data-kind": file.kind,
+          "data-stage": stageAttr,
           title: fileStatusTooltip(file),
         },
       })
@@ -1141,9 +1660,13 @@ export class GitView {
 
   private renderGraphPane(snapshot: GitSnapshot): void {
     const prevScrollTop = this.graphBodyEl.scrollTop;
-    const worktreeCount = snapshot.summary.repoChangedCount;
+    const repoStaged = snapshot.summary.repoStagedCount;
+    const repoUnstagedTotal =
+      snapshot.summary.repoUnstagedCount +
+      snapshot.summary.repoUntrackedCount +
+      snapshot.summary.repoConflictedCount;
 
-    if (snapshot.commits.length === 0 && worktreeCount === 0) {
+    if (snapshot.commits.length === 0 && repoStaged === 0 && repoUnstagedTotal === 0) {
       const empty = createEl("div", { className: "git-clean-state" });
       empty.appendChild(createEl("div", { className: "git-clean-title", text: "尚无任何提交记录" }));
       empty.appendChild(
@@ -1157,8 +1680,10 @@ export class GitView {
     }
 
     const layout = computeCommitGraphLayout(snapshot.commits, {
-      changedCount: worktreeCount,
+      stagedCount: repoStaged,
+      unstagedCount: repoUnstagedTotal,
       headOid: snapshot.summary.headOid,
+      unpushedHashes: snapshot.unpushedHashes,
     });
 
     const canvas = createEl("div", {
@@ -1193,7 +1718,7 @@ export class GitView {
     }
 
     for (const row of layout.rows) {
-      if (row.isWorktree) {
+      if (row.virtualKind === "unstaged") {
         svg.appendChild(
           createSvgEl("circle", {
             cx: row.cx,
@@ -1205,14 +1730,34 @@ export class GitView {
             "stroke-dasharray": "2.4 1.6",
           })
         );
+      } else if (row.virtualKind === "staged") {
+        svg.appendChild(
+          createSvgEl("circle", {
+            cx: row.cx,
+            cy: row.cy,
+            r: 6.4,
+            fill: row.color,
+            "fill-opacity": 0.22,
+          })
+        );
+        svg.appendChild(
+          createSvgEl("circle", {
+            cx: row.cx,
+            cy: row.cy,
+            r: 3.7,
+            fill: row.color,
+            stroke: "var(--bg-canvas)",
+            "stroke-width": 1.4,
+          })
+        );
       } else if (row.isHead) {
         svg.appendChild(
           createSvgEl("circle", {
             cx: row.cx,
             cy: row.cy,
             r: 6.8,
-            fill: row.color,
-            "fill-opacity": 0.22,
+            fill: row.isUnpushed ? "var(--signal-info)" : row.color,
+            "fill-opacity": 0.24,
           })
         );
         svg.appendChild(
@@ -1226,6 +1771,17 @@ export class GitView {
           })
         );
       } else if (row.isMerge) {
+        if (row.isUnpushed) {
+          svg.appendChild(
+            createSvgEl("circle", {
+              cx: row.cx,
+              cy: row.cy,
+              r: 6.0,
+              fill: "var(--signal-info)",
+              "fill-opacity": 0.16,
+            })
+          );
+        }
         svg.appendChild(
           createSvgEl("circle", {
             cx: row.cx,
@@ -1237,6 +1793,17 @@ export class GitView {
           })
         );
       } else {
+        if (row.isUnpushed) {
+          svg.appendChild(
+            createSvgEl("circle", {
+              cx: row.cx,
+              cy: row.cy,
+              r: 5.6,
+              fill: "var(--signal-info)",
+              "fill-opacity": 0.18,
+            })
+          );
+        }
         svg.appendChild(
           createSvgEl("circle", {
             cx: row.cx,
@@ -1254,29 +1821,58 @@ export class GitView {
     const rowsFrag = document.createDocumentFragment();
 
     for (const row of layout.rows) {
-      if (row.isWorktree) {
+      if (row.virtualKind === "unstaged") {
         const el = createEl("div", {
-          className: "git-commit-row is-worktree",
+          className: "git-commit-row is-worktree is-worktree-unstaged",
           attrs: {
-            "data-graph-action": "focus-worktree",
-            title: "点击聚焦左侧未提交改动文件树",
+            "data-graph-action": "focus-unstaged",
+            title: "点击聚焦左侧未暂存改动分组",
           },
         });
         const content = createEl("div", { className: "git-commit-content" });
         content.appendChild(
           createEl("span", {
             className: "git-ref-badge",
-            text: "工作区",
-            attrs: { "data-ref-kind": "worktree" },
+            text: "未暂存",
+            attrs: { "data-ref-kind": "worktree-unstaged" },
           })
         );
         content.appendChild(
           createEl("span", {
-            className: "git-commit-subject is-worktree-label",
-            text: `未提交改动（共 ${row.worktreeCount} 个文件）`,
+            className: "git-commit-subject is-worktree-label is-unstaged",
+            text: `尚未 git add（共 ${row.worktreeCount} 个文件）`,
           })
         );
         el.appendChild(content);
+        el.appendChild(createEl("span", { className: "git-worktree-hint", text: "待 add" }));
+        rowsFrag.appendChild(el);
+        continue;
+      }
+
+      if (row.virtualKind === "staged") {
+        const el = createEl("div", {
+          className: "git-commit-row is-worktree is-worktree-staged",
+          attrs: {
+            "data-graph-action": "focus-staged",
+            title: "点击聚焦左侧已暂存（待 commit）文件分组",
+          },
+        });
+        const content = createEl("div", { className: "git-commit-content" });
+        content.appendChild(
+          createEl("span", {
+            className: "git-ref-badge",
+            text: "已暂存 · 待 commit",
+            attrs: { "data-ref-kind": "worktree-staged" },
+          })
+        );
+        content.appendChild(
+          createEl("span", {
+            className: "git-commit-subject is-worktree-label is-staged",
+            text: `已 git add，等待提交（共 ${row.worktreeCount} 个文件）`,
+          })
+        );
+        el.appendChild(content);
+        el.appendChild(createEl("span", { className: "git-worktree-hint is-staged", text: "可 commit" }));
         rowsFrag.appendChild(el);
         continue;
       }
@@ -1284,24 +1880,48 @@ export class GitView {
       const commit = row.commit!;
       const isSelected = commit.hash === this.selectedCommitHash;
       const el = createEl("div", {
-        className: `git-commit-row${row.isHead ? " is-head" : ""}${isSelected ? " is-selected" : ""}`,
+        className: `git-commit-row${row.isHead ? " is-head" : ""}${row.isUnpushed ? " is-unpushed" : ""}${isSelected ? " is-selected" : ""}`,
         attrs: {
           "data-graph-action": "select-commit",
           "data-commit-hash": commit.hash,
-          title: `${commit.shortHash} · ${commit.subject}\n作者: ${commit.author} · ${commit.relativeTime}\n点击查看本次提交涉及的文件清单`,
+          title: [
+            `${commit.shortHash} · ${commit.subject}`,
+            row.isUnpushed
+              ? `状态: 本地已 git commit，尚未 git push 到 ${snapshot.summary.upstream ?? "远端"}`
+              : null,
+            `作者: ${commit.author} · ${commit.relativeTime}`,
+            "点击查看本次提交涉及的文件清单",
+          ]
+            .filter(Boolean)
+            .join("\n"),
         },
       });
 
       const content = createEl("div", { className: "git-commit-content" });
 
-      if (commit.refs.length > 0) {
+      if (commit.refs.length > 0 || row.isUnpushed) {
         const refsWrap = createEl("span", { className: "git-ref-list" });
         for (const ref of commit.refs) {
           refsWrap.appendChild(
             createEl("span", {
               className: "git-ref-badge",
               text: ref.kind === "tag" ? `🏷 ${ref.name}` : ref.name,
-              attrs: { "data-ref-kind": ref.kind },
+              attrs: {
+                "data-ref-kind": ref.kind,
+                title: ref.name,
+              },
+            })
+          );
+        }
+        if (row.isUnpushed) {
+          refsWrap.appendChild(
+            createEl("span", {
+              className: "git-ref-badge",
+              text: "↑ 待推送",
+              attrs: {
+                "data-ref-kind": "unpushed",
+                title: `本地已 git commit，尚未 git push 到 ${snapshot.summary.upstream ?? "远端"}`,
+              },
             })
           );
         }
@@ -1363,6 +1983,19 @@ export class GitView {
     const action = actionEl.dataset.gitAction;
     const projectId = store.uiState.activeProjectId;
 
+    if (action === "toggle-section") {
+      const sectionKind = actionEl.dataset.sectionKind as GitSectionKind | undefined;
+      if (!sectionKind || !projectId) return;
+      const set = this.getCollapsedSectionsSet(projectId);
+      if (set.has(sectionKind)) {
+        set.delete(sectionKind);
+      } else {
+        set.add(sectionKind);
+      }
+      this.renderFilesPane();
+      return;
+    }
+
     if (action === "toggle-folder") {
       const folderKey = actionEl.dataset.folderKey;
       if (!folderKey || !projectId) return;
@@ -1408,6 +2041,45 @@ export class GitView {
     }
   }
 
+  private focusFilesSection(sectionKind: GitSectionKind): void {
+    this.closeCommitDrawer();
+    const projectId = this.currentProjectId;
+    const snap = this.currentSnapshot;
+    if (!projectId || !snap) return;
+
+    // If the target section only has changes outside the current monorepo subdir, switch to full repo.
+    const summary = snap.summary;
+    if (summary.subdirPrefix && this.onlyProjectSubdir) {
+      const hasInSubdir =
+        sectionKind === "staged"
+          ? summary.stagedCount > 0
+          : summary.unstagedCount + summary.untrackedCount + summary.conflictedCount > 0;
+      const hasInRepo =
+        sectionKind === "staged"
+          ? summary.repoStagedCount > 0
+          : summary.repoUnstagedCount + summary.repoUntrackedCount + summary.repoConflictedCount > 0;
+      if (!hasInSubdir && hasInRepo) {
+        this.onlyProjectSubdir = false;
+        this.syncControlButtons();
+        this.renderHeaderGitPill(summary);
+      }
+    }
+
+    this.stageFilter = "all";
+    this.getCollapsedSectionsSet(projectId).delete(sectionKind);
+    this.renderFilesPane();
+
+    const targetSec = this.filesBodyEl.querySelector<HTMLElement>(
+      `[data-stage-section="${sectionKind}"]`
+    );
+    if (targetSec) {
+      targetSec.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      targetSec.classList.remove("is-flash");
+      void targetSec.offsetWidth;
+      targetSec.classList.add("is-flash");
+    }
+  }
+
   private async handleGraphClick(ev: MouseEvent): Promise<void> {
     const target = ev.target as HTMLElement | null;
     if (!target) return;
@@ -1417,9 +2089,13 @@ export class GitView {
 
     const action = actionEl.dataset.graphAction;
 
-    if (action === "focus-worktree") {
-      this.closeCommitDrawer();
-      this.fileSearchEl.focus();
+    if (action === "focus-staged") {
+      this.focusFilesSection("staged");
+      return;
+    }
+
+    if (action === "focus-unstaged") {
+      this.focusFilesSection("unstaged");
       return;
     }
 

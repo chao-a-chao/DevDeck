@@ -696,7 +696,16 @@ export class TerminalView {
           : summary.head ?? "HEAD";
         const dirty = summary.repoChangedCount > 0;
         this.applyLiveBranchDisplay(label, dirty);
-        const key = `${label}|${dirty ? "1" : "0"}`;
+        const key = [
+          label,
+          summary.headOid ?? "",
+          summary.repoStagedCount,
+          summary.repoUnstagedCount,
+          summary.repoUntrackedCount,
+          summary.repoConflictedCount,
+          summary.ahead,
+          summary.behind,
+        ].join("|");
         if (this.lastKnownBranchKey && key !== this.lastKnownBranchKey) {
           this.callbacks.onBranchDetected?.();
         }
