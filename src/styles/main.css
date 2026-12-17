@@ -5019,8 +5019,27 @@ html[data-platform="macos"] .window-controls {
   display: none;
 }
 
+/* macOS traffic lights occupy the top-left ~70x34px of the window. Reserve a dedicated
+   top row for them inside the sidebar header so the toolbar (collapse, brand, settings, add)
+   keeps its full width on a second row instead of overflowing a narrow 236px sidebar. */
 html[data-platform="macos"] .sidebar-header {
-  padding-left: 78px;
+  height: auto;
+  padding: 34px 12px 8px 14px;
+  gap: 6px;
+}
+
+html[data-platform="macos"] .sidebar-header-left,
+html[data-platform="macos"] .sidebar-header-right {
+  gap: 4px;
+}
+
+html[data-platform="macos"] .sidebar-header .brand-name {
+  font-size: 16px;
+  line-height: 20px;
+}
+
+html[data-platform="macos"] .sidebar-header .brand {
+  gap: 8px;
 }
 
 html[data-platform="macos"] .empty-header {
