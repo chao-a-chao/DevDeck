@@ -13,7 +13,6 @@ export type LogLevel = "info" | "warn" | "error";
 export interface AppSettings {
   theme: ThemeId;
   defaultEditor: string;
-  openEditorAsAdmin: boolean;
   minimizeToTray: boolean;
   releaseWebviewOnTray: boolean;
   maxLogLines: number;
@@ -75,6 +74,7 @@ export interface UiState {
   consoleSubTab: ConsoleSubTab;
   gitViewMode: GitViewMode;
   gitAllBranches: boolean;
+  gitSplitRatio: number;
   terminalShell: string;
   sidebarCollapsed: boolean;
 }
@@ -290,6 +290,46 @@ export interface GitCommitFilesResult {
   truncated: boolean;
 }
 
+export interface GitActionResult {
+  summary: string;
+  detail: string | null;
+  commitHash: string | null;
+}
+
+export interface GitUndoCommitResult {
+  undoneHash: string;
+  restoredMessage: string;
+}
+
+export type GitDiffMode = "staged" | "unstaged" | "untracked" | "commit";
+
+export interface GitDiffResult {
+  path: string;
+  mode: GitDiffMode;
+  commitHash: string | null;
+  diffText: string;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+  truncated: boolean;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  isCurrent: boolean;
+  isRemote: boolean;
+  upstream: string | null;
+  shortHash: string;
+  subject: string;
+}
+
+export interface GitStashEntry {
+  index: number;
+  reference: string;
+  message: string;
+  relativeTime: string;
+}
+
 export interface ShellInfo {
   id: string;
   label: string;
@@ -419,6 +459,108 @@ export const api = {
 
   revealGitFileInExplorer: (projectId: string, repoRelPath: string) =>
     invoke<void>("reveal_git_file_in_explorer", { projectId, repoRelPath }),
+
+  gitStageFiles: (
+    projectId: string,
+    paths: string[],
+    allInScope: boolean,
+    onlySubdir: boolean
+  ) =>
+    invoke<GitActionResult>("git_stage_files", {
+      projectId,
+      paths,
+      allInScope,
+      onlySubdir,
+    }),
+
+  gitUnstageFiles: (
+    projectId: string,
+    paths: string[],
+    allInScope: boolean,
+    onlySubdir: boolean
+  ) =>
+    invoke<GitActionResult>("git_unstage_files", {
+      projectId,
+      paths,
+      allInScope,
+      onlySubdir,
+    }),
+
+  gitDiscardFiles: (projectId: string, paths: string[]) =>
+    invoke<GitActionResult>("git_discard_files", { projectId, paths }),
+
+  gitGetHeadCommitMessage: (projectId: string) =>
+    invoke<string>("git_get_head_commit_message", { projectId }),
+
+  gitCommit: (
+    projectId: string,
+    message: string,
+    amend: boolean,
+    stageAllIfEmpty: boolean,
+    onlySubdir: boolean
+  ) =>
+    invoke<GitActionResult>("git_commit", {
+      projectId,
+      message,
+      amend,
+      stageAllIfEmpty,
+      onlySubdir,
+    }),
+
+  gitUndoLastCommit: (projectId: string) =>
+    invoke<GitUndoCommitResult>("git_undo_last_commit", { projectId }),
+
+  gitPush: (projectId: string) => invoke<GitActionResult>("git_push", { projectId }),
+
+  gitPull: (projectId: string) => invoke<GitActionResult>("git_pull", { projectId }),
+
+  gitFetch: (projectId: string) => invoke<GitActionResult>("git_fetch", { projectId }),
+
+  getGitFileDiff: (
+    projectId: string,
+    repoRelPath: string,
+    mode: GitDiffMode,
+    commitHash?: string | null
+  ) =>
+    invoke<GitDiffResult>("get_git_file_diff", {
+      projectId,
+      repoRelPath,
+      mode,
+      commitHash: commitHash ?? null,
+    }),
+
+  gitListBranches: (projectId: string) =>
+    invoke<GitBranchInfo[]>("git_list_branches", { projectId }),
+
+  gitSwitchBranch: (projectId: string, branchName: string, isRemote: boolean) =>
+    invoke<GitActionResult>("git_switch_branch", { projectId, branchName, isRemote }),
+
+  gitCreateBranch: (projectId: string, newBranch: string) =>
+    invoke<GitActionResult>("git_create_branch", { projectId, newBranch }),
+
+  gitListStashes: (projectId: string) =>
+    invoke<GitStashEntry[]>("git_list_stashes", { projectId }),
+
+  gitStashPush: (
+    projectId: string,
+    message: string | null,
+    includeUntracked: boolean
+  ) =>
+    invoke<GitActionResult>("git_stash_push", {
+      projectId,
+      message,
+      includeUntracked,
+    }),
+
+  gitStashPopOrApply: (projectId: string, stashRef: string, dropAfter: boolean) =>
+    invoke<GitActionResult>("git_stash_pop_or_apply", {
+      projectId,
+      stashRef,
+      dropAfter,
+    }),
+
+  gitStashDrop: (projectId: string, stashRef: string) =>
+    invoke<GitActionResult>("git_stash_drop", { projectId, stashRef }),
 
   getTerminalHostStatus: (projectId: string | null) =>
     invoke<TerminalHostStatus>("get_terminal_host_status", { projectId }),

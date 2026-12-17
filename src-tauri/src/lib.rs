@@ -9,7 +9,10 @@ pub mod tray;
 
 use crate::config::{ConfigStore, UiState, WindowGeometry, WorkspaceConfig};
 use crate::env_win::DetectedIde;
-use crate::git::{GitCommitFilesResult, GitSnapshot, GitSummary};
+use crate::git::{
+    GitActionResult, GitBranchInfo, GitCommitFilesResult, GitDiffResult, GitSnapshot,
+    GitStashEntry, GitSummary, GitUndoCommitResult,
+};
 use crate::ports::PortInfo;
 use crate::process::log_buffer::LogStreamPayload;
 use crate::process::{ProcessManager, StartResult, StopGroupResult, WorkspaceSnapshot};
@@ -273,6 +276,185 @@ async fn reveal_git_file_in_explorer(
         .pm
         .reveal_git_file_in_explorer(&project_id, &repo_rel_path)
         .await
+}
+
+#[tauri::command]
+async fn git_stage_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    paths: Vec<String>,
+    all_in_scope: bool,
+    only_subdir: bool,
+) -> Result<GitActionResult, String> {
+    state
+        .pm
+        .git_stage_files(&project_id, paths, all_in_scope, only_subdir)
+        .await
+}
+
+#[tauri::command]
+async fn git_unstage_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    paths: Vec<String>,
+    all_in_scope: bool,
+    only_subdir: bool,
+) -> Result<GitActionResult, String> {
+    state
+        .pm
+        .git_unstage_files(&project_id, paths, all_in_scope, only_subdir)
+        .await
+}
+
+#[tauri::command]
+async fn git_discard_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    paths: Vec<String>,
+) -> Result<GitActionResult, String> {
+    state.pm.git_discard_files(&project_id, paths).await
+}
+
+#[tauri::command]
+async fn git_get_head_commit_message(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<String, String> {
+    state.pm.git_get_head_commit_message(&project_id).await
+}
+
+#[tauri::command]
+async fn git_commit(
+    state: State<'_, AppState>,
+    project_id: String,
+    message: String,
+    amend: bool,
+    stage_all_if_empty: bool,
+    only_subdir: bool,
+) -> Result<GitActionResult, String> {
+    state
+        .pm
+        .git_commit(&project_id, message, amend, stage_all_if_empty, only_subdir)
+        .await
+}
+
+#[tauri::command]
+async fn git_undo_last_commit(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<GitUndoCommitResult, String> {
+    state.pm.git_undo_last_commit(&project_id).await
+}
+
+#[tauri::command]
+async fn git_push(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<GitActionResult, String> {
+    state.pm.git_push(&project_id).await
+}
+
+#[tauri::command]
+async fn git_pull(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<GitActionResult, String> {
+    state.pm.git_pull(&project_id).await
+}
+
+#[tauri::command]
+async fn git_fetch(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<GitActionResult, String> {
+    state.pm.git_fetch(&project_id).await
+}
+
+#[tauri::command]
+async fn get_git_file_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    repo_rel_path: String,
+    mode: String,
+    commit_hash: Option<String>,
+) -> Result<GitDiffResult, String> {
+    state
+        .pm
+        .get_git_file_diff(&project_id, &repo_rel_path, &mode, commit_hash)
+        .await
+}
+
+#[tauri::command]
+async fn git_list_branches(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<GitBranchInfo>, String> {
+    state.pm.git_list_branches(&project_id).await
+}
+
+#[tauri::command]
+async fn git_switch_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    branch_name: String,
+    is_remote: bool,
+) -> Result<GitActionResult, String> {
+    state
+        .pm
+        .git_switch_branch(&project_id, branch_name, is_remote)
+        .await
+}
+
+#[tauri::command]
+async fn git_create_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    new_branch: String,
+) -> Result<GitActionResult, String> {
+    state.pm.git_create_branch(&project_id, new_branch).await
+}
+
+#[tauri::command]
+async fn git_list_stashes(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<GitStashEntry>, String> {
+    state.pm.git_list_stashes(&project_id).await
+}
+
+#[tauri::command]
+async fn git_stash_push(
+    state: State<'_, AppState>,
+    project_id: String,
+    message: Option<String>,
+    include_untracked: bool,
+) -> Result<GitActionResult, String> {
+    state
+        .pm
+        .git_stash_push(&project_id, message, include_untracked)
+        .await
+}
+
+#[tauri::command]
+async fn git_stash_pop_or_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    stash_ref: String,
+    drop_after: bool,
+) -> Result<GitActionResult, String> {
+    state
+        .pm
+        .git_stash_pop_or_apply(&project_id, stash_ref, drop_after)
+        .await
+}
+
+#[tauri::command]
+async fn git_stash_drop(
+    state: State<'_, AppState>,
+    project_id: String,
+    stash_ref: String,
+) -> Result<GitActionResult, String> {
+    state.pm.git_stash_drop(&project_id, stash_ref).await
 }
 
 #[tauri::command]
@@ -666,6 +848,23 @@ pub fn run() {
             get_git_commit_files,
             open_git_file_in_editor,
             reveal_git_file_in_explorer,
+            git_stage_files,
+            git_unstage_files,
+            git_discard_files,
+            git_get_head_commit_message,
+            git_commit,
+            git_undo_last_commit,
+            git_push,
+            git_pull,
+            git_fetch,
+            get_git_file_diff,
+            git_list_branches,
+            git_switch_branch,
+            git_create_branch,
+            git_list_stashes,
+            git_stash_push,
+            git_stash_pop_or_apply,
+            git_stash_drop,
             get_terminal_host_status,
             start_or_attach_terminal,
             detach_terminal_stream,

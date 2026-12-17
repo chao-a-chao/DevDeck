@@ -511,8 +511,7 @@ export class LogView {
     this.statusTextEl.textContent = statusLabel(state.status);
     this.cwdEl.textContent = project.cwd;
     this.cwdEl.title = project.cwd;
-    const adminTag = store.config.settings.openEditorAsAdmin ? "管理员权限 · " : "";
-    this.editorBtn.title = `在 IDE 中打开（${adminTag}全局设置：${store.config.settings.defaultEditor || "code"}）`;
+    this.editorBtn.title = `在 IDE 中打开（全局设置：${store.config.settings.defaultEditor || "code"}）`;
 
     this.tickUptime();
 

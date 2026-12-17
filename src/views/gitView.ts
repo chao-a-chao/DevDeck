@@ -3,6 +3,8 @@ import {
   type GitChangedFile,
   type GitCommitFilesResult,
   type GitCommitNode,
+  type GitDiffMode,
+  type GitDiffResult,
   type GitFileKind,
   type GitSnapshot,
   type GitSummary,
@@ -18,10 +20,21 @@ import {
   type GitTreeFolderNode,
   type GitTreeNode,
 } from "../utils/gitGraph";
+import type { ModalManager } from "./projectModal";
+
+export interface GitViewCallbacks {
+  modals: ModalManager;
+  onGitMutated?: () => void;
+}
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const GIT_POLL_INTERVAL_MS = 5000;
 const DEFAULT_MAX_COMMITS = 90;
+const DEFAULT_GIT_SPLIT_RATIO = 0.38;
+const MIN_GIT_SPLIT_RATIO = 0.15;
+const MAX_GIT_SPLIT_RATIO = 0.78;
+const MIN_LEFT_COL_PX = 210;
+const MIN_RIGHT_COL_PX = 280;
 
 const REPO_STATE_LABELS: Record<string, string> = {
   merging: "合并中",
@@ -32,12 +45,11 @@ const REPO_STATE_LABELS: Record<string, string> = {
 };
 
 type GitSectionKind = "conflicted" | "staged" | "unstaged";
-type GitStageFilter = "all" | "staged" | "unstaged" | "untracked" | "conflicted";
+type GitStageFilter = "all" | "staged" | "unstaged" | "conflicted";
 
 interface GitFileSection {
   kind: GitSectionKind;
   title: string;
-  hint: string;
   files: GitChangedFile[];
 }
 
@@ -177,8 +189,8 @@ function statusCodeLabel(code: string): string {
 }
 
 function fileBadgeCode(file: GitChangedFile): string {
-  if (file.kind === "untracked") return "?";
-  if (file.kind === "conflicted") return "U";
+  if (file.kind === "untracked") return "U";
+  if (file.kind === "conflicted") return "!";
   if (file.kind === "renamed") return "R";
   if (file.kind === "deleted") return "D";
   if (file.kind === "added") return "A";
@@ -232,7 +244,7 @@ function buildFileSections(files: GitChangedFile[], filter: GitStageFilter): Git
       continue;
     }
     if (file.kind === "untracked") {
-      if (filter === "all" || filter === "untracked") {
+      if (filter === "all" || filter === "unstaged") {
         unstaged.push(file);
       }
       continue;
@@ -250,23 +262,20 @@ function buildFileSections(files: GitChangedFile[], filter: GitStageFilter): Git
     sections.push({
       kind: "conflicted",
       title: "合并冲突",
-      hint: "需先解决冲突",
       files: conflicted,
     });
   }
   if (staged.length > 0) {
     sections.push({
       kind: "staged",
-      title: "已暂存 · 待 commit",
-      hint: "已 git add",
+      title: "已暂存",
       files: staged,
     });
   }
   if (unstaged.length > 0) {
     sections.push({
       kind: "unstaged",
-      title: filter === "untracked" ? "未跟踪 · 待 add" : "未暂存 · 待 add",
-      hint: "尚未 git add",
+      title: "未暂存",
       files: unstaged,
     });
   }
@@ -375,28 +384,51 @@ export class GitView {
 
   private unavailableEl = byId("git-unavailable-state");
   private workbenchEl = byId("git-workbench");
+  private splitterEl = byId("git-splitter");
 
-  private filesCountEl = byId("git-files-count");
+  private stageTabsEl = byId("git-stage-tabs");
   private scopeBtnEl = byId<HTMLButtonElement>("btn-git-scope");
   private viewModeGroupEl = byId("git-view-mode-group");
   private toggleExpandBtnEl = byId<HTMLButtonElement>("btn-git-toggle-expand");
+  private commitBoxEl = byId("git-commit-box");
+  private commitInputEl = byId<HTMLTextAreaElement>("git-commit-input");
+  private amendWrapEl = byId("git-amend-wrap");
+  private amendCheckEl = byId<HTMLInputElement>("git-amend-check");
+  private commitHintEl = byId("git-commit-hint");
+  private splitCommitEl = byId("git-split-commit");
+  private commitBtnEl = byId<HTMLButtonElement>("btn-git-commit");
+  private commitMenuBtnEl = byId<HTMLButtonElement>("btn-git-commit-menu");
+  private commitPopoverEl = byId("git-commit-popover");
+  private commitMenuCommitBtnEl = byId<HTMLButtonElement>("btn-git-commit-menu-commit");
+  private popoverCommitLabelEl = byId("git-popover-commit-label");
+  private popoverPushLabelEl = byId("git-popover-push-label");
+  private commitPushBtnEl = byId<HTMLButtonElement>("btn-git-commit-push");
   private fileSearchEl = byId<HTMLInputElement>("git-file-search");
   private filesBodyEl = byId("git-files-body");
-  private filesFooterEl = byId("git-files-footer");
 
   private syncStatusChipEl = byId("git-sync-status-chip");
   private repoStateChipEl = byId("git-repo-state-chip");
+  private branchesBtnEl = byId<HTMLButtonElement>("btn-git-branches");
+  private branchTriggerLabelEl = byId("git-branch-trigger-label");
+  private stashBtnEl = byId<HTMLButtonElement>("btn-git-stash");
+  private fetchBtnEl = byId<HTMLButtonElement>("btn-git-fetch");
+  private pullBtnEl = byId<HTMLButtonElement>("btn-git-pull");
+  private pushBtnEl = byId<HTMLButtonElement>("btn-git-push");
   private branchScopeGroupEl = byId("git-branch-scope-group");
   private refreshBtnEl = byId<HTMLButtonElement>("btn-git-refresh");
+  private graphMetaEl = byId("git-graph-meta");
   private graphBodyEl = byId("git-graph-body");
 
   private drawerEl = byId("git-commit-drawer");
+  private drawerBackBtnEl = byId<HTMLButtonElement>("btn-git-drawer-back");
   private drawerHashEl = byId("git-drawer-hash");
   private drawerTitleEl = byId("git-drawer-title");
   private drawerMetaEl = byId("git-drawer-meta");
+  private drawerActionsEl = byId("git-drawer-actions");
   private drawerCloseBtnEl = byId<HTMLButtonElement>("btn-git-drawer-close");
   private drawerListEl = byId("git-drawer-list");
 
+  private callbacks: GitViewCallbacks;
   private currentProjectId: string | null = null;
   private currentProjectContextKey = "";
   private currentSummary: GitSummary | null = null;
@@ -406,23 +438,41 @@ export class GitView {
   private stageFilter: GitStageFilter = "all";
   private onlyProjectSubdir = true;
   private selectedCommitHash: string | null = null;
+  private selectedCommitNode: GitCommitNode | null = null;
+  private drawerMode: "closed" | "commit" | "diff" = "closed";
+  private activeDiffTarget: {
+    path: string;
+    mode: GitDiffMode;
+    commitHash?: string | null;
+    fromCommit?: GitCommitNode | null;
+  } | null = null;
   private collapsedFoldersByProject = new Map<string, Set<string>>();
   private collapsedSectionsByProject = new Map<string, Set<GitSectionKind>>();
+  private commitDraftByProject = new Map<string, string>();
+  private amendByProject = new Map<string, boolean>();
 
   private reqSeq = 0;
   private commitFilesReqSeq = 0;
+  private diffReqSeq = 0;
   private pollTimerId: number | null = null;
   private isFetching = false;
+  private isMutating = false;
+  private activeMutationKind: string | null = null;
   private refreshQueued = false;
   private pendingSilentRefresh = true;
 
-  constructor() {
+  constructor(callbacks: GitViewCallbacks) {
+    this.callbacks = callbacks;
     this.bindControls();
+    this.bindSplitter();
+    this.applySplitRatio(store.uiState.gitSplitRatio);
 
     store.onSelection(() => {
+      this.applySplitRatio(store.uiState.gitSplitRatio);
       this.handleProjectSelectionChanged();
     });
     store.onConfig(() => {
+      this.applySplitRatio(store.uiState.gitSplitRatio);
       const active = store.getActiveProject();
       const nextKey = getProjectGitContextKey(active);
       if (nextKey === this.currentProjectContextKey) return;
@@ -447,9 +497,111 @@ export class GitView {
       }
     });
     store.onSubTab(() => {
+      this.applySplitRatio(store.uiState.gitSplitRatio);
       this.renderSubTabChrome();
       this.syncPollingLifecycle();
       this.scheduleRefresh(false);
+    });
+  }
+
+  private applySplitRatio(ratio: number): number {
+    const safe = Number.isFinite(ratio)
+      ? Math.min(MAX_GIT_SPLIT_RATIO, Math.max(MIN_GIT_SPLIT_RATIO, ratio))
+      : DEFAULT_GIT_SPLIT_RATIO;
+    const pct = Number((safe * 100).toFixed(2));
+    this.workbenchEl.style.setProperty("--git-left-pct", `${pct}%`);
+    this.splitterEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+    return safe;
+  }
+
+  private bindSplitter(): void {
+    let activePointerId: number | null = null;
+    let currentRatio = store.uiState.gitSplitRatio;
+
+    const finishDrag = (commit: boolean): void => {
+      if (activePointerId === null) return;
+      const pid = activePointerId;
+      activePointerId = null;
+      this.splitterEl.classList.remove("is-dragging");
+      document.body.classList.remove("git-resizing");
+      try {
+        if (this.splitterEl.hasPointerCapture(pid)) {
+          this.splitterEl.releasePointerCapture(pid);
+        }
+      } catch {
+        // Ignore if pointer capture already released
+      }
+      if (commit) {
+        store.setGitSplitRatio(currentRatio);
+      }
+    };
+
+    const updateFromClientX = (clientX: number): void => {
+      const rect = this.workbenchEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const maxLeftPx = Math.max(MIN_LEFT_COL_PX, rect.width - MIN_RIGHT_COL_PX - 1);
+      const rawLeftPx = Math.min(maxLeftPx, Math.max(MIN_LEFT_COL_PX, clientX - rect.left));
+      currentRatio = this.applySplitRatio(rawLeftPx / rect.width);
+    };
+
+    this.splitterEl.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      activePointerId = ev.pointerId;
+      currentRatio = store.uiState.gitSplitRatio;
+      this.splitterEl.classList.add("is-dragging");
+      document.body.classList.add("git-resizing");
+      try {
+        this.splitterEl.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore if capture fails
+      }
+      updateFromClientX(ev.clientX);
+    });
+
+    this.splitterEl.addEventListener("pointermove", (ev) => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      updateFromClientX(ev.clientX);
+    });
+
+    this.splitterEl.addEventListener("pointerup", (ev) => {
+      if (ev.pointerId !== activePointerId) return;
+      updateFromClientX(ev.clientX);
+      finishDrag(true);
+    });
+
+    this.splitterEl.addEventListener("pointercancel", (ev) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishDrag(true);
+    });
+
+    this.splitterEl.addEventListener("lostpointercapture", () => {
+      finishDrag(true);
+    });
+
+    this.splitterEl.addEventListener("dblclick", () => {
+      const reset = this.applySplitRatio(DEFAULT_GIT_SPLIT_RATIO);
+      store.setGitSplitRatio(reset);
+    });
+
+    this.splitterEl.addEventListener("keydown", (ev) => {
+      const step = ev.shiftKey ? 0.05 : 0.025;
+      let next: number | null = null;
+      if (ev.key === "ArrowLeft") {
+        next = store.uiState.gitSplitRatio - step;
+      } else if (ev.key === "ArrowRight") {
+        next = store.uiState.gitSplitRatio + step;
+      } else if (ev.key === "Home") {
+        next = MIN_GIT_SPLIT_RATIO;
+      } else if (ev.key === "End") {
+        next = MAX_GIT_SPLIT_RATIO;
+      } else if (ev.key === "Enter" || ev.key === " ") {
+        next = DEFAULT_GIT_SPLIT_RATIO;
+      }
+      if (next === null) return;
+      ev.preventDefault();
+      const applied = this.applySplitRatio(next);
+      store.setGitSplitRatio(applied);
     });
   }
 
@@ -482,8 +634,96 @@ export class GitView {
     this.scopeBtnEl.addEventListener("click", () => {
       this.onlyProjectSubdir = !this.onlyProjectSubdir;
       this.syncControlButtons();
+      this.syncCommitControls();
       this.renderHeaderGitPill(this.currentSummary);
       this.renderFilesPane();
+    });
+
+    // Inline commit message input (per-project draft persistence + Ctrl+Enter submit)
+    this.commitInputEl.addEventListener("input", () => {
+      if (this.currentProjectId) {
+        this.commitDraftByProject.set(this.currentProjectId, this.commitInputEl.value);
+      }
+      this.autoSizeCommitInput();
+      this.syncCommitControls();
+    });
+    this.commitInputEl.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        this.setCommitPopoverOpen(false);
+        void this.triggerCommit(ev.shiftKey);
+      }
+    });
+
+    // Amend toggle (strictly restricted to local unpushed HEAD commits)
+    this.amendCheckEl.addEventListener("change", () => {
+      if (!this.currentProjectId) return;
+      const checked = this.amendCheckEl.checked;
+      this.amendByProject.set(this.currentProjectId, checked);
+      this.syncCommitControls();
+      if (checked && !this.commitInputEl.value.trim()) {
+        const pid = this.currentProjectId;
+        void api
+          .gitGetHeadCommitMessage(pid)
+          .then((msg) => {
+            if (pid !== this.currentProjectId || !this.amendCheckEl.checked) return;
+            if (!this.commitInputEl.value.trim() && msg) {
+              this.commitInputEl.value = msg;
+              this.commitDraftByProject.set(pid, msg);
+              this.autoSizeCommitInput();
+              this.syncCommitControls();
+            }
+          })
+          .catch(() => {});
+      }
+    });
+
+    this.commitBtnEl.addEventListener("click", () => {
+      this.setCommitPopoverOpen(false);
+      void this.triggerCommit(false);
+    });
+    this.commitMenuBtnEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (this.commitMenuBtnEl.disabled) return;
+      const isOpen = !this.commitPopoverEl.classList.contains("is-hidden");
+      this.setCommitPopoverOpen(!isOpen);
+    });
+    this.commitMenuCommitBtnEl.addEventListener("click", () => {
+      this.setCommitPopoverOpen(false);
+      void this.triggerCommit(false);
+    });
+    this.commitPushBtnEl.addEventListener("click", () => {
+      this.setCommitPopoverOpen(false);
+      void this.triggerCommit(true);
+    });
+    document.addEventListener("click", (ev) => {
+      if (this.commitPopoverEl.classList.contains("is-hidden")) return;
+      const target = ev.target as Node | null;
+      if (target && this.splitCommitEl.contains(target)) return;
+      this.setCommitPopoverOpen(false);
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !this.commitPopoverEl.classList.contains("is-hidden")) {
+        this.setCommitPopoverOpen(false);
+        this.commitMenuBtnEl.focus();
+      }
+    });
+
+    // Right toolbar interactive actions (Branch, Stash, Fetch, Pull, Push)
+    this.branchesBtnEl.addEventListener("click", () => {
+      this.openBranchModal();
+    });
+    this.stashBtnEl.addEventListener("click", () => {
+      this.openStashModal();
+    });
+    this.fetchBtnEl.addEventListener("click", () => {
+      void this.triggerFetch();
+    });
+    this.pullBtnEl.addEventListener("click", () => {
+      void this.triggerPull();
+    });
+    this.pushBtnEl.addEventListener("click", () => {
+      void this.triggerPush();
     });
 
     // Collapse / expand all folders in tree mode
@@ -538,13 +778,18 @@ export class GitView {
       void this.handleFilesClick(ev);
     });
 
-    // Interactive stage filter pills in footer
-    this.filesFooterEl.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-stage-filter]");
+    // Top stage filter tabs (全部 / 已暂存 / 未暂存 / 冲突)
+    this.stageTabsEl.addEventListener("click", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      const btn = target?.closest<HTMLButtonElement>("[data-stage-filter]");
       if (!btn || btn.disabled) return;
       const raw = btn.dataset.stageFilter as GitStageFilter | undefined;
       if (!raw) return;
-      this.stageFilter = this.stageFilter === raw ? "all" : raw;
+      if (this.stageFilter === raw && raw !== "all") {
+        this.stageFilter = "all";
+      } else {
+        this.stageFilter = raw;
+      }
       this.renderFilesPane();
     });
 
@@ -553,12 +798,21 @@ export class GitView {
       void this.handleGraphClick(ev);
     });
 
-    // Commit drawer controls
+    // Commit / Diff drawer controls
     this.drawerCloseBtnEl.addEventListener("click", () => {
       this.closeCommitDrawer();
     });
+    this.drawerBackBtnEl.addEventListener("click", () => {
+      if (this.activeDiffTarget?.fromCommit) {
+        const commit = this.activeDiffTarget.fromCommit;
+        void this.openCommitDrawer(commit.hash, commit);
+      }
+    });
     this.drawerListEl.addEventListener("click", (ev) => {
       void this.handleDrawerClick(ev);
+    });
+    this.drawerActionsEl.addEventListener("click", (ev) => {
+      void this.handleDrawerHeaderActionClick(ev);
     });
   }
 
@@ -574,11 +828,17 @@ export class GitView {
   }
 
   closeCommitDrawer(): void {
-    if (this.selectedCommitHash === null) return;
+    if (this.drawerMode === "closed" && this.selectedCommitHash === null) return;
+    this.drawerMode = "closed";
     this.selectedCommitHash = null;
+    this.selectedCommitNode = null;
+    this.activeDiffTarget = null;
     this.drawerEl.classList.add("is-hidden");
+    this.drawerBackBtnEl.classList.add("is-hidden");
+    this.drawerActionsEl.replaceChildren();
     this.drawerListEl.replaceChildren();
     this.syncSelectedCommitHighlight();
+    this.syncActiveDiffFileHighlight();
   }
 
   refreshOnWakeOrFocus(): void {
@@ -622,6 +882,11 @@ export class GitView {
       this.fileFilterQuery = "";
       this.stageFilter = "all";
       this.fileSearchEl.value = "";
+      this.commitInputEl.value = nextId ? (this.commitDraftByProject.get(nextId) ?? "") : "";
+      this.amendCheckEl.checked = nextId ? Boolean(this.amendByProject.get(nextId)) : false;
+      this.autoSizeCommitInput();
+      this.syncCommitControls();
+      this.syncGraphToolbarButtons();
       this.closeCommitDrawer();
       this.renderHeaderGitPill(null);
       if (store.uiState.consoleSubTab === "git") {
@@ -681,7 +946,7 @@ export class GitView {
 
     if (shouldPoll && this.pollTimerId === null) {
       this.pollTimerId = window.setInterval(() => {
-        if (document.hidden || this.isFetching) return;
+        if (document.hidden || this.isFetching || this.isMutating) return;
         if (
           store.uiState.activeTab !== "workspace" ||
           store.uiState.consoleSubTab !== "git" ||
@@ -740,7 +1005,7 @@ export class GitView {
 
     if (!silent) {
       this.refreshBtnEl.disabled = true;
-      this.refreshBtnEl.textContent = "↻ 刷新中...";
+      this.refreshBtnEl.classList.add("is-spinning");
     }
 
     try {
@@ -751,6 +1016,8 @@ export class GitView {
       this.currentSnapshot = snapshot;
       this.renderHeaderGitPill(snapshot.summary);
       this.syncControlButtons();
+      this.syncCommitControls();
+      this.syncGraphToolbarButtons();
 
       const fp = buildSnapshotFingerprint(projectId, allBranches, snapshot);
       if (!silent || fp !== this.lastFingerprint) {
@@ -789,9 +1056,386 @@ export class GitView {
       if (seq === this.reqSeq) {
         this.isFetching = false;
         this.refreshBtnEl.disabled = false;
-        this.refreshBtnEl.textContent = "↻ 刷新";
+        this.refreshBtnEl.classList.remove("is-spinning");
       }
     }
+  }
+
+  private setCommitPopoverOpen(open: boolean): void {
+    this.commitPopoverEl.classList.toggle("is-hidden", !open);
+    this.commitMenuBtnEl.setAttribute("aria-expanded", String(open));
+  }
+
+  private autoSizeCommitInput(): void {
+    this.commitInputEl.style.height = "auto";
+    const next = Math.min(108, Math.max(46, this.commitInputEl.scrollHeight));
+    this.commitInputEl.style.height = `${next}px`;
+  }
+
+  /**
+   * Only local unpushed HEAD commits (ahead > 0 or branch with no upstream yet) may be
+   * soft-undone or amended. Already-pushed commits are strictly immutable.
+   */
+  private canMutateHeadCommit(summary: GitSummary | null): boolean {
+    if (!summary || summary.availability !== "ok") return false;
+    if (!summary.headOid || summary.detached) return false;
+    return !summary.upstream || summary.ahead > 0;
+  }
+
+  private syncCommitControls(): void {
+    const s = this.currentSnapshot?.summary ?? this.currentSummary;
+    if (!s || s.availability !== "ok") {
+      this.setCommitPopoverOpen(false);
+      this.commitBoxEl.classList.add("is-hidden");
+      return;
+    }
+
+    const canAmend = this.canMutateHeadCommit(s);
+    if (!canAmend && this.amendCheckEl.checked) {
+      this.amendCheckEl.checked = false;
+      if (this.currentProjectId) {
+        this.amendByProject.set(this.currentProjectId, false);
+      }
+    }
+    this.amendWrapEl.classList.toggle("is-hidden", !canAmend);
+    this.amendCheckEl.disabled = this.isMutating || !canAmend;
+
+    const scopedChanged = this.onlyProjectSubdir ? s.changedCount : s.repoChangedCount;
+    const hasChanges = scopedChanged > 0 || s.repoStagedCount > 0;
+    const showBox = hasChanges || canAmend;
+    this.commitBoxEl.classList.toggle("is-hidden", !showBox);
+
+    const amend = canAmend && this.amendCheckEl.checked;
+    const hasStaged = s.repoStagedCount > 0;
+    const canSubmit = !this.isMutating && (amend || hasStaged || scopedChanged > 0);
+    const canPush = Boolean(s.headOid || hasStaged || scopedChanged > 0) && !s.detached;
+
+    this.commitInputEl.disabled = this.isMutating;
+    this.commitBtnEl.disabled = !canSubmit;
+    this.commitMenuBtnEl.disabled = !canSubmit;
+    this.commitMenuCommitBtnEl.disabled = !canSubmit;
+    this.commitPushBtnEl.disabled = !canSubmit || !canPush;
+    if (!canSubmit) {
+      this.setCommitPopoverOpen(false);
+    }
+
+    if (this.isMutating && this.activeMutationKind === "commit") {
+      this.commitBtnEl.textContent = "提交中...";
+      this.popoverCommitLabelEl.textContent = "提交";
+      this.popoverPushLabelEl.textContent = "提交并推送";
+      this.commitHintEl.textContent = "正在提交...";
+      this.commitHintEl.dataset.hintState = "muted";
+    } else if (this.isMutating && this.activeMutationKind === "commit-push") {
+      this.commitBtnEl.textContent = "推送中...";
+      this.popoverCommitLabelEl.textContent = "提交";
+      this.popoverPushLabelEl.textContent = "提交并推送";
+      this.commitHintEl.textContent = "提交并推送中...";
+      this.commitHintEl.dataset.hintState = "muted";
+    } else if (amend) {
+      this.commitBtnEl.textContent = "更新提交";
+      this.commitBtnEl.title = "使用当前暂存内容与提交说明更新最近一次本地未推送提交 (Amend)";
+      this.popoverCommitLabelEl.textContent = "更新上次提交";
+      this.popoverPushLabelEl.textContent = "更新并推送";
+      this.commitHintEl.textContent = hasStaged ? `Amend · ${s.repoStagedCount} 项已暂存` : "Amend 上次提交";
+      this.commitHintEl.dataset.hintState = "amend";
+    } else if (hasStaged) {
+      this.commitBtnEl.textContent = "提交";
+      this.commitBtnEl.title = `提交已暂存的 ${s.repoStagedCount} 个文件 (Ctrl+Enter)`;
+      this.popoverCommitLabelEl.textContent = `提交已暂存 (${s.repoStagedCount})`;
+      this.popoverPushLabelEl.textContent = "提交并推送";
+      this.commitHintEl.textContent = `${s.repoStagedCount} 个已暂存`;
+      this.commitHintEl.dataset.hintState = "staged";
+    } else if (scopedChanged > 0) {
+      this.commitBtnEl.textContent = "提交";
+      this.commitBtnEl.title = "暂存区为空，点击将自动暂存当前范围全部改动并提交 (Ctrl+Enter)";
+      this.popoverCommitLabelEl.textContent = "暂存全部并提交";
+      this.popoverPushLabelEl.textContent = "暂存提交并推送";
+      this.commitHintEl.textContent = `自动暂存 ${scopedChanged} 项`;
+      this.commitHintEl.dataset.hintState = "unstaged";
+    } else {
+      this.commitBtnEl.textContent = "提交";
+      this.popoverCommitLabelEl.textContent = "提交";
+      this.popoverPushLabelEl.textContent = "提交并推送";
+      this.commitHintEl.textContent = "";
+      delete this.commitHintEl.dataset.hintState;
+    }
+  }
+
+  private syncGraphToolbarButtons(): void {
+    const s = this.currentSnapshot?.summary ?? this.currentSummary;
+    const ok = Boolean(s && s.availability === "ok");
+
+    this.branchesBtnEl.disabled = !ok || this.isMutating;
+    this.stashBtnEl.disabled = !ok || this.isMutating;
+    this.fetchBtnEl.disabled = !ok || this.isMutating;
+
+    if (!s || s.availability !== "ok") {
+      this.branchTriggerLabelEl.textContent = "分支";
+      this.pullBtnEl.disabled = true;
+      this.pushBtnEl.disabled = true;
+      return;
+    }
+
+    const branchName = this.formatBranchDisplay(s);
+    this.branchTriggerLabelEl.textContent = branchName;
+    this.branchesBtnEl.title = `当前分支: ${branchName}（点击切换或新建分支）`;
+
+    this.stashBtnEl.textContent = s.stashCount > 0 ? `储藏 ${s.stashCount}` : "储藏";
+    this.stashBtnEl.classList.toggle("is-highlight", s.stashCount > 0);
+
+    const canPull = Boolean(s.upstream) && !s.detached && !this.isMutating;
+    this.pullBtnEl.disabled = !canPull;
+    this.pullBtnEl.textContent =
+      this.isMutating && this.activeMutationKind === "pull"
+        ? "拉取中..."
+        : s.behind > 0
+          ? `↓${s.behind} 拉取`
+          : "↓ 拉取";
+    this.pullBtnEl.classList.toggle("is-highlight", s.behind > 0);
+    this.pullBtnEl.title = s.upstream
+      ? `从 ${s.upstream} 快进拉取更新 (git pull --ff-only)`
+      : "当前分支未关联上游远端分支";
+
+    const canPush = Boolean(s.headOid) && !s.detached && !this.isMutating;
+    const isPublish = !s.upstream && Boolean(s.headOid) && !s.detached;
+    this.pushBtnEl.disabled = !canPush;
+    this.pushBtnEl.textContent =
+      this.isMutating && this.activeMutationKind === "push"
+        ? "推送中..."
+        : s.ahead > 0
+          ? `↑${s.ahead} 推送`
+          : isPublish
+            ? "↑ 发布"
+            : "↑ 推送";
+    this.pushBtnEl.classList.toggle("is-highlight", s.ahead > 0 || isPublish);
+    this.pushBtnEl.title = s.upstream
+      ? s.ahead > 0
+        ? `推送 ${s.ahead} 个本地提交到 ${s.upstream}`
+        : `推送当前分支到 ${s.upstream}`
+      : "当前分支尚未推送，点击将自动执行 git push -u 发布到远端";
+
+    this.fetchBtnEl.textContent =
+      this.isMutating && this.activeMutationKind === "fetch" ? "Fetch..." : "Fetch";
+  }
+
+  private async runGitMutation<T>(
+    kind: string,
+    errorTitle: string,
+    fn: () => Promise<T>
+  ): Promise<T | null> {
+    if (this.isMutating) return null;
+    this.isMutating = true;
+    this.activeMutationKind = kind;
+    this.syncCommitControls();
+    this.syncGraphToolbarButtons();
+    try {
+      const res = await fn();
+      await this.loadFullSnapshot(true);
+      this.callbacks.onGitMutated?.();
+      this.refreshActiveDiffAfterMutation();
+      return res;
+    } catch (err) {
+      showToast({ kind: "error", title: errorTitle, message: String(err) });
+      return null;
+    } finally {
+      this.isMutating = false;
+      this.activeMutationKind = null;
+      this.syncCommitControls();
+      this.syncGraphToolbarButtons();
+    }
+  }
+
+  private refreshActiveDiffAfterMutation(): void {
+    if (this.drawerMode !== "diff" || !this.activeDiffTarget) return;
+    const target = this.activeDiffTarget;
+    if (target.mode === "commit") return;
+    const file = this.currentSnapshot?.files.find((f) => f.path === target.path);
+    if (!file) {
+      this.closeCommitDrawer();
+      return;
+    }
+    const stillValid =
+      (target.mode === "staged" && file.staged) ||
+      (target.mode === "untracked" && file.kind === "untracked") ||
+      (target.mode === "unstaged" && file.unstaged && file.kind !== "untracked");
+    if (stillValid) {
+      void this.openDiffDrawer(target.path, target.mode);
+    } else if (file.staged) {
+      void this.openDiffDrawer(target.path, "staged");
+    } else if (file.kind === "untracked") {
+      void this.openDiffDrawer(target.path, "untracked");
+    } else if (file.unstaged) {
+      void this.openDiffDrawer(target.path, "unstaged");
+    } else {
+      this.closeCommitDrawer();
+    }
+  }
+
+  private async triggerCommit(andPush: boolean): Promise<void> {
+    const projectId = store.uiState.activeProjectId;
+    const s = this.currentSnapshot?.summary ?? this.currentSummary;
+    if (!projectId || !s || s.availability !== "ok" || this.isMutating) return;
+
+    const msg = this.commitInputEl.value.trim();
+    if (!msg) {
+      this.commitInputEl.focus();
+      showToast({ kind: "warn", title: "请先输入提交说明", message: "" }, 1800);
+      return;
+    }
+
+    const amend = this.canMutateHeadCommit(s) && this.amendCheckEl.checked;
+    const stageAllIfEmpty = !amend && s.repoStagedCount === 0;
+    const kind = andPush ? "commit-push" : "commit";
+
+    this.isMutating = true;
+    this.activeMutationKind = kind;
+    this.syncCommitControls();
+    this.syncGraphToolbarButtons();
+
+    try {
+      const commitRes = await api.gitCommit(
+        projectId,
+        msg,
+        amend,
+        stageAllIfEmpty,
+        this.onlyProjectSubdir
+      );
+      this.commitInputEl.value = "";
+      this.commitDraftByProject.set(projectId, "");
+      this.amendCheckEl.checked = false;
+      this.amendByProject.set(projectId, false);
+      this.autoSizeCommitInput();
+
+      if (andPush) {
+        await this.loadFullSnapshot(true);
+        try {
+          const pushRes = await api.gitPush(projectId);
+          await this.loadFullSnapshot(true);
+          this.callbacks.onGitMutated?.();
+          this.refreshActiveDiffAfterMutation();
+          showToast(
+            {
+              kind: "success",
+              title: `${commitRes.summary}并已推送`,
+              message: `${commitRes.commitHash ? `${commitRes.commitHash} · ` : ""}${pushRes.summary}`,
+            },
+            2600
+          );
+        } catch (pushErr) {
+          this.callbacks.onGitMutated?.();
+          showToast({
+            kind: "warn",
+            title: "已提交到本地，但推送失败",
+            message: String(pushErr),
+          });
+        }
+      } else {
+        await this.loadFullSnapshot(true);
+        this.callbacks.onGitMutated?.();
+        this.refreshActiveDiffAfterMutation();
+        showToast(
+          {
+            kind: "success",
+            title: commitRes.summary,
+            message: [commitRes.commitHash, commitRes.detail].filter(Boolean).join(" · "),
+          },
+          2400
+        );
+      }
+    } catch (err) {
+      showToast({ kind: "error", title: "提交失败", message: String(err) });
+    } finally {
+      this.isMutating = false;
+      this.activeMutationKind = null;
+      this.syncCommitControls();
+      this.syncGraphToolbarButtons();
+    }
+  }
+
+  private async triggerPush(): Promise<void> {
+    const projectId = store.uiState.activeProjectId;
+    if (!projectId) return;
+    const res = await this.runGitMutation("push", "推送失败", () => api.gitPush(projectId));
+    if (res) {
+      showToast({ kind: "success", title: res.summary, message: res.detail ?? "" }, 2400);
+    }
+  }
+
+  private async triggerPull(): Promise<void> {
+    const projectId = store.uiState.activeProjectId;
+    if (!projectId) return;
+    const res = await this.runGitMutation("pull", "拉取失败", () => api.gitPull(projectId));
+    if (res) {
+      showToast({ kind: "success", title: res.summary, message: res.detail ?? "" }, 2400);
+    }
+  }
+
+  private async triggerFetch(): Promise<void> {
+    const projectId = store.uiState.activeProjectId;
+    if (!projectId) return;
+    const res = await this.runGitMutation("fetch", "Fetch 失败", () => api.gitFetch(projectId));
+    if (res) {
+      showToast({ kind: "success", title: res.summary, message: "" }, 2000);
+    }
+  }
+
+  private async triggerUndoLastCommit(): Promise<void> {
+    const projectId = store.uiState.activeProjectId;
+    const s = this.currentSnapshot?.summary ?? this.currentSummary;
+    if (!projectId || !this.canMutateHeadCommit(s)) return;
+    const res = await this.runGitMutation("undo-commit", "撤销本地提交失败", () =>
+      api.gitUndoLastCommit(projectId)
+    );
+    if (res) {
+      if (res.restoredMessage) {
+        this.commitInputEl.value = res.restoredMessage;
+        this.commitDraftByProject.set(projectId, res.restoredMessage);
+      }
+      this.amendCheckEl.checked = false;
+      this.amendByProject.set(projectId, false);
+      this.autoSizeCommitInput();
+      this.syncCommitControls();
+      this.commitInputEl.focus();
+      showToast(
+        {
+          kind: "success",
+          title: `已撤销本地提交 ${res.undoneHash}`,
+          message: "代码改动已完整保留在「已暂存」区，原提交说明已回填",
+        },
+        3000
+      );
+    }
+  }
+
+  private openBranchModal(): void {
+    const projectId = store.uiState.activeProjectId;
+    const s = this.currentSnapshot?.summary ?? this.currentSummary;
+    if (!projectId || !s || s.availability !== "ok") return;
+    this.callbacks.modals.openGitBranchModal({
+      projectId,
+      currentBranch: this.formatBranchDisplay(s),
+      hasDirtyWorktree: s.repoChangedCount > 0,
+      onOpenStash: () => this.openStashModal(),
+      onMutated: async () => {
+        this.closeCommitDrawer();
+        await this.loadFullSnapshot(true);
+        this.callbacks.onGitMutated?.();
+      },
+    });
+  }
+
+  private openStashModal(): void {
+    const projectId = store.uiState.activeProjectId;
+    const s = this.currentSnapshot?.summary ?? this.currentSummary;
+    if (!projectId || !s || s.availability !== "ok") return;
+    this.callbacks.modals.openGitStashModal({
+      projectId,
+      hasDirtyWorktree: s.repoChangedCount > 0,
+      onMutated: async () => {
+        await this.loadFullSnapshot(true);
+        this.callbacks.onGitMutated?.();
+      },
+    });
   }
 
   private formatBranchDisplay(summary: GitSummary): string {
@@ -1018,19 +1662,19 @@ export class GitView {
     const el = this.syncStatusChipEl;
     if (summary.upstream) {
       if (summary.ahead > 0 && summary.behind > 0) {
-        el.textContent = `↑${summary.ahead} 待推送 · ↓${summary.behind} 待拉取`;
+        el.textContent = `↑${summary.ahead} · ↓${summary.behind}`;
         el.dataset.syncState = "diverged";
         el.title = `本地分支领先 ${summary.upstream} ${summary.ahead} 个提交，同时落后 ${summary.behind} 个提交`;
       } else if (summary.ahead > 0) {
-        el.textContent = `↑${summary.ahead} 本地待推送`;
+        el.textContent = `↑${summary.ahead} 待推送`;
         el.dataset.syncState = "ahead";
         el.title = `本地已 git commit ${summary.ahead} 个提交，尚未 git push 到 ${summary.upstream}`;
       } else if (summary.behind > 0) {
-        el.textContent = `↓${summary.behind} 远端有更新`;
+        el.textContent = `↓${summary.behind} 待拉取`;
         el.dataset.syncState = "behind";
         el.title = `${summary.upstream} 领先本地 ${summary.behind} 个提交，可执行 git pull 同步`;
       } else {
-        el.textContent = "✓ 已同步远端";
+        el.textContent = `✓ 已同步 ${summary.upstream}`;
         el.dataset.syncState = "synced";
         el.title = `当前分支提交已与 ${summary.upstream} 完全同步`;
       }
@@ -1084,7 +1728,7 @@ export class GitView {
       if ((q === "未暂存" || q === "unstaged" || q === "未add") && f.unstaged && f.kind !== "untracked") {
         return true;
       }
-      if ((q === "未跟踪" || q === "untracked") && f.kind === "untracked") {
+      if ((q === "未跟踪" || q === "untracked" || q === "?") && f.kind === "untracked") {
         return true;
       }
       if ((q === "冲突" || q === "conflicted") && f.kind === "conflicted") {
@@ -1112,32 +1756,35 @@ export class GitView {
     return set;
   }
 
-  private buildFooterFilterPill(
-    filter: Exclude<GitStageFilter, "all">,
+  private buildStageFilterTab(
+    filter: GitStageFilter,
     label: string,
     count: number
   ): HTMLButtonElement {
     const active = this.stageFilter === filter;
+    const isDisabled = filter !== "all" && count === 0 && !active;
     const btn = createEl("button", {
-      className: `git-footer-pill${count > 0 ? " has-count" : ""}${active ? " is-active" : ""}`,
+      className: `git-stage-tab${active ? " is-active" : ""}${count > 0 ? " has-count" : ""}`,
       attrs: {
         type: "button",
+        role: "tab",
         "data-stage-filter": filter,
-        "aria-pressed": String(active),
+        "aria-selected": String(active),
         title:
-          count > 0
-            ? active
-              ? `当前仅显示「${label}」，点击恢复显示全部`
-              : `点击仅筛选「${label}」文件`
-            : `当前无${label}文件`,
+          filter === "all"
+            ? `显示全部 ${count} 个改动文件`
+            : count > 0
+              ? active
+                ? `当前仅看「${label}」，再次点击恢复全部`
+                : `仅筛选「${label}」文件 (${count})`
+              : `当前无${label}文件`,
       },
     });
-    if (count === 0 && !active) {
+    if (isDisabled) {
       btn.disabled = true;
     }
-    btn.appendChild(createEl("span", { className: "git-footer-dot", attrs: { "aria-hidden": "true" } }));
-    btn.appendChild(createEl("span", { className: "git-footer-pill-label", text: label }));
-    btn.appendChild(createEl("span", { className: "git-footer-pill-num", text: String(count) }));
+    btn.appendChild(createEl("span", { className: "git-stage-tab-label", text: label }));
+    btn.appendChild(createEl("span", { className: "git-stage-tab-count", text: String(count) }));
     return btn;
   }
 
@@ -1149,7 +1796,7 @@ export class GitView {
     const scoped = this.getScopedFiles();
     const stripPrefix = this.getActiveStripPrefix();
 
-    // Footer breakdown counts across scoped files
+    // Stage breakdown across scoped files
     let stagedCount = 0;
     let unstagedCount = 0;
     let untrackedCount = 0;
@@ -1162,12 +1809,12 @@ export class GitView {
         if (f.unstaged) unstagedCount += 1;
       }
     }
+    const unstagedTotal = unstagedCount + untrackedCount;
 
     // Automatically reset stage filter if the filtered bucket became empty after git add/commit
     if (
       (this.stageFilter === "staged" && stagedCount === 0) ||
-      (this.stageFilter === "unstaged" && unstagedCount === 0) ||
-      (this.stageFilter === "untracked" && untrackedCount === 0) ||
+      (this.stageFilter === "unstaged" && unstagedTotal === 0) ||
       (this.stageFilter === "conflicted" && conflictedCount === 0)
     ) {
       this.stageFilter = "all";
@@ -1176,39 +1823,14 @@ export class GitView {
     const filtered = this.getFilteredFiles();
     const sections = buildFileSections(filtered, this.stageFilter);
 
-    const visibleUniquePaths = new Set<string>();
-    for (const sec of sections) {
-      for (const f of sec.files) visibleUniquePaths.add(f.path);
-    }
-
-    this.filesCountEl.textContent =
-      visibleUniquePaths.size === scoped.length
-        ? String(scoped.length)
-        : `${visibleUniquePaths.size} / ${scoped.length}`;
-
-    const footerFrag = document.createDocumentFragment();
-    const pillsWrap = createEl("div", { className: "git-footer-pills" });
+    const tabsFrag = document.createDocumentFragment();
+    tabsFrag.appendChild(this.buildStageFilterTab("all", "全部", scoped.length));
     if (conflictedCount > 0) {
-      pillsWrap.appendChild(this.buildFooterFilterPill("conflicted", "冲突", conflictedCount));
+      tabsFrag.appendChild(this.buildStageFilterTab("conflicted", "冲突", conflictedCount));
     }
-    pillsWrap.appendChild(this.buildFooterFilterPill("staged", "已暂存", stagedCount));
-    pillsWrap.appendChild(this.buildFooterFilterPill("unstaged", "未暂存", unstagedCount));
-    pillsWrap.appendChild(this.buildFooterFilterPill("untracked", "未跟踪", untrackedCount));
-    footerFrag.appendChild(pillsWrap);
-
-    const rightMeta: string[] = [];
-    if (snap.summary.stashCount > 0) {
-      rightMeta.push(`Stash ${snap.summary.stashCount}`);
-    }
-    if (snap.filesTruncated) {
-      rightMeta.push("已截断至前 2000 项");
-    }
-    if (rightMeta.length > 0) {
-      footerFrag.appendChild(
-        createEl("span", { className: "git-footer-meta", text: rightMeta.join(" · ") })
-      );
-    }
-    this.filesFooterEl.replaceChildren(footerFrag);
+    tabsFrag.appendChild(this.buildStageFilterTab("staged", "已暂存", stagedCount));
+    tabsFrag.appendChild(this.buildStageFilterTab("unstaged", "未暂存", unstagedTotal));
+    this.stageTabsEl.replaceChildren(tabsFrag);
 
     if (scoped.length === 0) {
       this.renderCleanFilesState(snap);
@@ -1279,6 +1901,7 @@ export class GitView {
             tree,
             section.kind,
             keyPrefix,
+            stripPrefix,
             0,
             collapsedFolders,
             forceExpand
@@ -1293,6 +1916,15 @@ export class GitView {
       }
 
       frag.appendChild(secWrap);
+    }
+
+    if (snap.filesTruncated) {
+      frag.appendChild(
+        createEl("div", {
+          className: "git-truncated-note",
+          text: "改动文件过多，列表已截断至前 2000 项",
+        })
+      );
     }
 
     if (store.uiState.gitViewMode === "tree") {
@@ -1342,16 +1974,26 @@ export class GitView {
       );
       const chips = createEl("div", { className: "git-clean-chips" });
       chips.appendChild(
-        createEl("span", {
-          className: "git-clean-pill is-ahead",
-          text: `↑${s.ahead} 待推送`,
+        createEl("button", {
+          className: "git-clean-pill is-ahead is-clickable",
+          text: `↑${s.ahead} 立即推送`,
+          attrs: {
+            type: "button",
+            "data-git-action": "quick-push",
+            title: `点击将 ${s.ahead} 个本地提交推送至 ${s.upstream ?? "远端"}`,
+          },
         })
       );
       if (s.behind > 0) {
         chips.appendChild(
-          createEl("span", {
-            className: "git-clean-pill is-behind",
-            text: `↓${s.behind} 待拉取`,
+          createEl("button", {
+            className: "git-clean-pill is-behind is-clickable",
+            text: `↓${s.behind} 立即拉取`,
+            attrs: {
+              type: "button",
+              "data-git-action": "quick-pull",
+              title: "点击快进拉取远端新提交",
+            },
           })
         );
       }
@@ -1374,6 +2016,19 @@ export class GitView {
           text: `本地无未提交改动，${s.upstream ?? "远端"} 领先本地 ${s.behind} 个提交（待 git pull）`,
         })
       );
+      const chips = createEl("div", { className: "git-clean-chips" });
+      chips.appendChild(
+        createEl("button", {
+          className: "git-clean-pill is-behind is-clickable",
+          text: `↓${s.behind} 立即拉取`,
+          attrs: {
+            type: "button",
+            "data-git-action": "quick-pull",
+            title: "点击快进拉取远端新提交",
+          },
+        })
+      );
+      cleanBox.appendChild(chips);
       this.filesBodyEl.replaceChildren(cleanBox);
       return;
     }
@@ -1397,8 +2052,12 @@ export class GitView {
   }
 
   private buildSectionHeaderEl(section: GitFileSection, isCollapsed: boolean): HTMLElement {
-    const btn = createEl("button", {
+    const header = createEl("div", {
       className: `git-section-header${isCollapsed ? " is-collapsed" : ""}`,
+    });
+
+    const toggleBtn = createEl("button", {
+      className: "git-section-toggle",
       attrs: {
         type: "button",
         "aria-expanded": String(!isCollapsed),
@@ -1410,37 +2069,62 @@ export class GitView {
 
     const caret = createEl("span", { className: "git-tree-caret" });
     caret.appendChild(createChevronSvg());
-    btn.appendChild(caret);
+    toggleBtn.appendChild(caret);
 
-    btn.appendChild(
+    toggleBtn.appendChild(
       createEl("span", {
         className: "git-section-dot",
         attrs: { "aria-hidden": "true" },
       })
     );
 
-    btn.appendChild(
+    toggleBtn.appendChild(
       createEl("span", {
         className: "git-section-title",
         text: section.title,
       })
     );
 
-    btn.appendChild(
-      createEl("span", {
-        className: "git-section-hint",
-        text: section.hint,
-      })
-    );
-
-    btn.appendChild(
+    toggleBtn.appendChild(
       createEl("span", {
         className: "git-section-count",
         text: String(section.files.length),
       })
     );
 
-    return btn;
+    header.appendChild(toggleBtn);
+
+    if (section.kind === "unstaged") {
+      header.appendChild(
+        createEl("button", {
+          className: "git-section-action-btn is-stage",
+          text: "+ 全部",
+          attrs: {
+            type: "button",
+            "data-git-action": "stage-all",
+            title: this.onlyProjectSubdir
+              ? "暂存当前项目范围全部改动 (git add)"
+              : "暂存整个仓库全部改动 (git add -A)",
+          },
+        })
+      );
+    } else if (section.kind === "staged") {
+      header.appendChild(
+        createEl("button", {
+          className: "git-section-action-btn is-unstage",
+          text: "− 全部",
+          attrs: {
+            type: "button",
+            "data-git-action": "unstage-all",
+            title: this.onlyProjectSubdir
+              ? "撤销当前项目范围全部暂存"
+              : "撤销整个仓库全部暂存",
+          },
+        })
+      );
+    }
+
+    return header;
   }
 
   private appendTreeNodes(
@@ -1448,6 +2132,7 @@ export class GitView {
     nodes: GitTreeNode[],
     sectionKind: GitSectionKind,
     keyPrefix: string,
+    stripPrefix: string,
     depth: number,
     collapsed: Set<string>,
     forceExpand: boolean
@@ -1455,14 +2140,18 @@ export class GitView {
     for (const node of nodes) {
       if (node.type === "folder") {
         const scopedKey = `${keyPrefix}${node.key}`;
+        const repoFolderPath = stripPrefix ? `${stripPrefix}${node.key}` : node.key;
         const isCollapsed = !forceExpand && collapsed.has(scopedKey);
-        parent.appendChild(this.buildFolderRowEl(node, scopedKey, depth, isCollapsed));
+        parent.appendChild(
+          this.buildFolderRowEl(node, sectionKind, scopedKey, repoFolderPath, depth, isCollapsed)
+        );
         if (!isCollapsed) {
           this.appendTreeNodes(
             parent,
             node.children,
             sectionKind,
             keyPrefix,
+            stripPrefix,
             depth + 1,
             collapsed,
             forceExpand
@@ -1476,15 +2165,17 @@ export class GitView {
 
   private buildFolderRowEl(
     folder: GitTreeFolderNode,
+    sectionKind: GitSectionKind,
     scopedFolderKey: string,
+    repoFolderPath: string,
     depth: number,
     isCollapsed: boolean
   ): HTMLElement {
-    const row = createEl("button", {
+    const row = createEl("div", {
       className: `git-tree-row git-folder-row${isCollapsed ? " is-collapsed" : ""}`,
       attrs: {
-        type: "button",
         role: "treeitem",
+        tabindex: "0",
         "aria-expanded": String(!isCollapsed),
         "data-git-action": "toggle-folder",
         "data-folder-key": scopedFolderKey,
@@ -1510,6 +2201,27 @@ export class GitView {
         text: folder.name,
       })
     );
+
+    if (sectionKind === "unstaged" || sectionKind === "staged") {
+      const folderActions = createEl("div", { className: "git-folder-actions" });
+      folderActions.appendChild(
+        createEl("button", {
+          className: `git-mini-btn git-mini-op ${sectionKind === "unstaged" ? "is-stage" : "is-unstage"}`,
+          text: sectionKind === "unstaged" ? "+" : "−",
+          attrs: {
+            type: "button",
+            "data-git-action": sectionKind === "unstaged" ? "stage-path" : "unstage-path",
+            "data-repo-path": repoFolderPath,
+            title:
+              sectionKind === "unstaged"
+                ? `暂存目录 ${folder.key} 下的全部改动`
+                : `撤销目录 ${folder.key} 下的全部暂存`,
+          },
+        })
+      );
+      row.appendChild(folderActions);
+    }
+
     row.appendChild(
       createEl("span", {
         className: "git-folder-count",
@@ -1529,16 +2241,28 @@ export class GitView {
     const partial = isPartiallyStaged(file);
     const stageAttr =
       sectionKind === "unstaged" && file.kind === "untracked" ? "untracked" : sectionKind;
+    const diffMode: GitDiffMode =
+      sectionKind === "staged"
+        ? "staged"
+        : file.kind === "untracked"
+          ? "untracked"
+          : "unstaged";
+    const isDiffActive =
+      this.drawerMode === "diff" &&
+      this.activeDiffTarget?.path === file.path &&
+      this.activeDiffTarget?.mode === diffMode;
 
     const row = createEl("div", {
-      className: "git-tree-row git-file-row",
+      className: `git-tree-row git-file-row${isDiffActive ? " is-diff-active" : ""}`,
       attrs: {
         role: "treeitem",
         "data-kind": file.kind,
         "data-stage": stageAttr,
+        "data-diff-mode": diffMode,
         "data-repo-path": file.path,
+        "data-git-action": "preview-diff",
         style: `--tree-depth: ${depth}`,
-        title: `${file.path}\n${fileStatusTooltip(file)}`,
+        title: `${file.path}\n${fileStatusTooltip(file)}\n点击预览文件 Diff`,
       },
     });
     if (partial) {
@@ -1573,6 +2297,52 @@ export class GitView {
     const right = createEl("div", { className: "git-file-right" });
 
     const actions = createEl("div", { className: "git-file-actions" });
+    if (sectionKind === "staged") {
+      actions.appendChild(
+        createEl("button", {
+          className: "git-mini-btn git-mini-op is-unstage",
+          text: "−",
+          attrs: {
+            type: "button",
+            title: "撤销暂存 (unstage)",
+            "data-git-action": "unstage-path",
+            "data-repo-path": file.path,
+          },
+        })
+      );
+    } else {
+      actions.appendChild(
+        createEl("button", {
+          className: "git-mini-btn git-mini-op is-stage",
+          text: "+",
+          attrs: {
+            type: "button",
+            title: sectionKind === "conflicted" ? "标记已解决并暂存 (git add)" : "暂存该文件 (git add)",
+            "data-git-action": "stage-path",
+            "data-repo-path": file.path,
+          },
+        })
+      );
+      if (sectionKind === "unstaged") {
+        actions.appendChild(
+          createEl("button", {
+            className: "git-mini-btn git-mini-op is-discard",
+            text: "↺",
+            attrs: {
+              type: "button",
+              title:
+                file.kind === "untracked"
+                  ? "删除该未跟踪文件（需确认）"
+                  : "丢弃工作区未暂存改动（需确认）",
+              "data-git-action": "discard-path",
+              "data-file-kind": file.kind,
+              "data-repo-path": file.path,
+            },
+          })
+        );
+      }
+    }
+
     if (file.kind !== "deleted") {
       actions.appendChild(
         createEl("button", {
@@ -1617,41 +2387,37 @@ export class GitView {
 
     right.appendChild(actions);
 
-    const stageLabel =
-      sectionKind === "conflicted"
-        ? "冲突"
-        : sectionKind === "staged"
-          ? partial
-            ? "部分add"
-            : "已add"
-          : file.kind === "untracked"
-            ? "未跟踪"
-            : partial
-              ? "另有改动"
-              : "未add";
-
-    right.appendChild(
+    // Scheme B solid/hollow micro-dot + Scheme A bare single-letter status code (zero boxes!)
+    const isSolidDot = sectionKind === "staged" || sectionKind === "conflicted";
+    const signal = createEl("span", {
+      className: "git-file-signal",
+      attrs: {
+        "data-kind": file.kind,
+        "data-stage": stageAttr,
+        title: fileStatusTooltip(file),
+      },
+    });
+    signal.appendChild(
       createEl("span", {
-        className: "git-stage-tag",
-        text: stageLabel,
+        className: `git-status-dot ${isSolidDot ? "is-solid" : "is-hollow"}`,
         attrs: {
+          "data-kind": file.kind,
           "data-stage": stageAttr,
-          title: fileStatusTooltip(file),
+          "aria-hidden": "true",
         },
       })
     );
-
-    right.appendChild(
+    signal.appendChild(
       createEl("span", {
-        className: "git-status-badge",
+        className: "git-status-code",
         text: fileBadgeCode(file),
         attrs: {
           "data-kind": file.kind,
           "data-stage": stageAttr,
-          title: fileStatusTooltip(file),
         },
       })
     );
+    right.appendChild(signal);
 
     row.appendChild(main);
     row.appendChild(right);
@@ -1665,6 +2431,11 @@ export class GitView {
       snapshot.summary.repoUnstagedCount +
       snapshot.summary.repoUntrackedCount +
       snapshot.summary.repoConflictedCount;
+
+    const scopeLabel = store.uiState.gitAllBranches
+      ? "全部分支"
+      : this.formatBranchDisplay(snapshot.summary);
+    this.graphMetaEl.textContent = `${scopeLabel} · ${snapshot.commits.length} 条记录`;
 
     if (snapshot.commits.length === 0 && repoStaged === 0 && repoUnstagedTotal === 0) {
       const empty = createEl("div", { className: "git-clean-state" });
@@ -1693,7 +2464,7 @@ export class GitView {
       },
     });
 
-    // Single crisp SVG layer for all branch swimlanes & commit nodes
+    // Single crisp 1.5px Morandi SVG layer for all branch swimlanes & commit nodes
     const svg = createSvgEl("svg", {
       class: "git-graph-svg",
       width: layout.graphWidth,
@@ -1707,47 +2478,28 @@ export class GitView {
         d: edge.d,
         fill: "none",
         stroke: edge.color,
-        "stroke-width": edge.dashed ? 1.5 : 1.75,
+        "stroke-width": edge.dashed ? 1.35 : 1.5,
         "stroke-linecap": "round",
-        "stroke-opacity": edge.dashed ? 0.85 : 0.88,
+        "stroke-opacity": edge.dashed ? 0.62 : 0.84,
       };
       if (edge.dashed) {
-        pathAttrs["stroke-dasharray"] = "3 2.5";
+        pathAttrs["stroke-dasharray"] = "2.5 2.5";
       }
       svg.appendChild(createSvgEl("path", pathAttrs));
     }
 
     for (const row of layout.rows) {
-      if (row.virtualKind === "unstaged") {
+      if (row.virtualKind === "worktree") {
+        const allStaged = row.stagedCount > 0 && row.unstagedCount === 0;
         svg.appendChild(
           createSvgEl("circle", {
             cx: row.cx,
             cy: row.cy,
-            r: 4.5,
-            fill: "var(--bg-canvas)",
+            r: 4.2,
+            fill: allStaged ? row.color : "var(--bg-canvas)",
             stroke: row.color,
-            "stroke-width": 1.6,
-            "stroke-dasharray": "2.4 1.6",
-          })
-        );
-      } else if (row.virtualKind === "staged") {
-        svg.appendChild(
-          createSvgEl("circle", {
-            cx: row.cx,
-            cy: row.cy,
-            r: 6.4,
-            fill: row.color,
-            "fill-opacity": 0.22,
-          })
-        );
-        svg.appendChild(
-          createSvgEl("circle", {
-            cx: row.cx,
-            cy: row.cy,
-            r: 3.7,
-            fill: row.color,
-            stroke: "var(--bg-canvas)",
-            "stroke-width": 1.4,
+            "stroke-width": 1.5,
+            ...(allStaged ? {} : { "stroke-dasharray": "2.2 1.6" }),
           })
         );
       } else if (row.isHead) {
@@ -1755,16 +2507,16 @@ export class GitView {
           createSvgEl("circle", {
             cx: row.cx,
             cy: row.cy,
-            r: 6.8,
-            fill: row.isUnpushed ? "var(--signal-info)" : row.color,
-            "fill-opacity": 0.24,
+            r: 6.4,
+            fill: row.isUnpushed ? "var(--git-untracked)" : row.color,
+            "fill-opacity": 0.2,
           })
         );
         svg.appendChild(
           createSvgEl("circle", {
             cx: row.cx,
             cy: row.cy,
-            r: 4.1,
+            r: 3.8,
             fill: row.color,
             stroke: "var(--bg-canvas)",
             "stroke-width": 1.4,
@@ -1776,8 +2528,8 @@ export class GitView {
             createSvgEl("circle", {
               cx: row.cx,
               cy: row.cy,
-              r: 6.0,
-              fill: "var(--signal-info)",
+              r: 5.8,
+              fill: "var(--git-untracked)",
               "fill-opacity": 0.16,
             })
           );
@@ -1786,10 +2538,10 @@ export class GitView {
           createSvgEl("circle", {
             cx: row.cx,
             cy: row.cy,
-            r: 3.9,
+            r: 3.7,
             fill: "var(--bg-canvas)",
             stroke: row.color,
-            "stroke-width": 2,
+            "stroke-width": 1.8,
           })
         );
       } else {
@@ -1798,9 +2550,9 @@ export class GitView {
             createSvgEl("circle", {
               cx: row.cx,
               cy: row.cy,
-              r: 5.6,
-              fill: "var(--signal-info)",
-              "fill-opacity": 0.18,
+              r: 5.4,
+              fill: "var(--git-untracked)",
+              "fill-opacity": 0.16,
             })
           );
         }
@@ -1808,10 +2560,10 @@ export class GitView {
           createSvgEl("circle", {
             cx: row.cx,
             cy: row.cy,
-            r: 3.3,
+            r: 3.2,
             fill: row.color,
             stroke: "var(--bg-canvas)",
-            "stroke-width": 1.1,
+            "stroke-width": 1.2,
           })
         );
       }
@@ -1821,58 +2573,69 @@ export class GitView {
     const rowsFrag = document.createDocumentFragment();
 
     for (const row of layout.rows) {
-      if (row.virtualKind === "unstaged") {
+      if (row.virtualKind === "worktree") {
+        const defaultAction = row.stagedCount > 0 && row.unstagedCount === 0 ? "focus-staged" : "focus-unstaged";
         const el = createEl("div", {
-          className: "git-commit-row is-worktree is-worktree-unstaged",
+          className: "git-commit-row is-worktree",
           attrs: {
-            "data-graph-action": "focus-unstaged",
-            title: "点击聚焦左侧未暂存改动分组",
+            "data-graph-action": defaultAction,
+            title: "点击跳转到左侧对应工作区文件分组",
           },
         });
         const content = createEl("div", { className: "git-commit-content" });
         content.appendChild(
           createEl("span", {
             className: "git-ref-badge",
-            text: "未暂存",
-            attrs: { "data-ref-kind": "worktree-unstaged" },
+            text: "工作区",
+            attrs: { "data-ref-kind": "worktree" },
           })
         );
         content.appendChild(
           createEl("span", {
-            className: "git-commit-subject is-worktree-label is-unstaged",
-            text: `尚未 git add（共 ${row.worktreeCount} 个文件）`,
+            className: "git-commit-subject is-worktree-label",
+            text: "当前未提交改动",
           })
         );
         el.appendChild(content);
-        el.appendChild(createEl("span", { className: "git-worktree-hint", text: "待 add" }));
-        rowsFrag.appendChild(el);
-        continue;
-      }
 
-      if (row.virtualKind === "staged") {
-        const el = createEl("div", {
-          className: "git-commit-row is-worktree is-worktree-staged",
-          attrs: {
-            "data-graph-action": "focus-staged",
-            title: "点击聚焦左侧已暂存（待 commit）文件分组",
-          },
-        });
-        const content = createEl("div", { className: "git-commit-content" });
-        content.appendChild(
-          createEl("span", {
-            className: "git-ref-badge",
-            text: "已暂存 · 待 commit",
-            attrs: { "data-ref-kind": "worktree-staged" },
-          })
-        );
-        content.appendChild(
-          createEl("span", {
-            className: "git-commit-subject is-worktree-label is-staged",
-            text: `已 git add，等待提交（共 ${row.worktreeCount} 个文件）`,
-          })
-        );
-        el.appendChild(content);
-        el.appendChild(createEl("span", { className: "git-worktree-hint is-staged", text: "可 commit" }));
+        const chips = createEl("div", { className: "git-wt-chips" });
+        if (row.stagedCount > 0) {
+          const btn = createEl("button", {
+            className: "git-wt-chip is-staged",
+            attrs: {
+              type: "button",
+              "data-graph-action": "focus-staged",
+              title: "点击聚焦左侧「已暂存」分组",
+            },
+          });
+          btn.appendChild(
+            createEl("span", {
+              className: "git-status-dot is-solid",
+              attrs: { "data-stage": "staged", "aria-hidden": "true" },
+            })
+          );
+          btn.appendChild(createEl("span", { text: `${row.stagedCount} 已暂存` }));
+          chips.appendChild(btn);
+        }
+        if (row.unstagedCount > 0) {
+          const btn = createEl("button", {
+            className: "git-wt-chip is-unstaged",
+            attrs: {
+              type: "button",
+              "data-graph-action": "focus-unstaged",
+              title: "点击聚焦左侧「未暂存」分组",
+            },
+          });
+          btn.appendChild(
+            createEl("span", {
+              className: "git-status-dot is-hollow",
+              attrs: { "data-stage": "unstaged", "aria-hidden": "true" },
+            })
+          );
+          btn.appendChild(createEl("span", { text: `${row.unstagedCount} 未暂存` }));
+          chips.appendChild(btn);
+        }
+        el.appendChild(chips);
         rowsFrag.appendChild(el);
         continue;
       }
@@ -1936,6 +2699,19 @@ export class GitView {
       );
 
       const meta = createEl("div", { className: "git-commit-meta" });
+      if (row.isHead && this.canMutateHeadCommit(snapshot.summary)) {
+        meta.appendChild(
+          createEl("button", {
+            className: "git-undo-commit-btn",
+            text: "↶ 撤销",
+            attrs: {
+              type: "button",
+              "data-graph-action": "undo-last-commit",
+              title: "软撤销本次本地提交（改动完整保留在已暂存区，原提交说明自动回填；仅限未推送提交）",
+            },
+          })
+        );
+      }
       meta.appendChild(
         createEl("span", {
           className: "git-commit-author",
@@ -1996,6 +2772,42 @@ export class GitView {
       return;
     }
 
+    if (action === "stage-all") {
+      ev.stopPropagation();
+      if (!projectId) return;
+      const res = await this.runGitMutation("stage", "暂存全部失败", () =>
+        api.gitStageFiles(projectId, [], true, this.onlyProjectSubdir)
+      );
+      if (res) {
+        showToast({ kind: "success", title: res.summary, message: "" }, 1800);
+      }
+      return;
+    }
+
+    if (action === "unstage-all") {
+      ev.stopPropagation();
+      if (!projectId) return;
+      const res = await this.runGitMutation("unstage", "撤销全部暂存失败", () =>
+        api.gitUnstageFiles(projectId, [], true, this.onlyProjectSubdir)
+      );
+      if (res) {
+        showToast({ kind: "info", title: res.summary, message: "" }, 1800);
+      }
+      return;
+    }
+
+    if (action === "quick-push") {
+      ev.stopPropagation();
+      await this.triggerPush();
+      return;
+    }
+
+    if (action === "quick-pull") {
+      ev.stopPropagation();
+      await this.triggerPull();
+      return;
+    }
+
     if (action === "toggle-folder") {
       const folderKey = actionEl.dataset.folderKey;
       if (!folderKey || !projectId) return;
@@ -2011,6 +2823,67 @@ export class GitView {
 
     const repoPath = actionEl.dataset.repoPath;
     if (!repoPath || !projectId) return;
+
+    if (action === "stage-path") {
+      ev.stopPropagation();
+      const res = await this.runGitMutation("stage", "暂存失败", () =>
+        api.gitStageFiles(projectId, [repoPath], false, this.onlyProjectSubdir)
+      );
+      if (res) {
+        showToast({ kind: "success", title: "已暂存 (git add)", message: repoPath }, 1600);
+      }
+      return;
+    }
+
+    if (action === "unstage-path") {
+      ev.stopPropagation();
+      const res = await this.runGitMutation("unstage", "撤销暂存失败", () =>
+        api.gitUnstageFiles(projectId, [repoPath], false, this.onlyProjectSubdir)
+      );
+      if (res) {
+        showToast({ kind: "info", title: "已撤销暂存", message: repoPath }, 1600);
+      }
+      return;
+    }
+
+    if (action === "discard-path") {
+      ev.stopPropagation();
+      const fileKind = actionEl.dataset.fileKind;
+      const isUntracked = fileKind === "untracked";
+      this.callbacks.modals.openConfirmModal({
+        title: isUntracked ? "删除未跟踪文件" : "丢弃未暂存改动",
+        description: isUntracked
+          ? "确定要永久删除该未跟踪文件吗？此操作无法撤销。"
+          : "确定要丢弃该文件在工作区的未暂存修改并还原吗？此操作无法撤销。",
+        noticeTitle: isUntracked ? "将从磁盘删除以下新文件：" : "将丢弃以下文件的未暂存修改：",
+        noticeBody: repoPath,
+        confirmLabel: isUntracked ? "确认删除文件" : "确认丢弃改动",
+        busyLabel: "正在处理...",
+        danger: true,
+        onConfirm: async () => {
+          const res = await api.gitDiscardFiles(projectId, [repoPath]);
+          await this.loadFullSnapshot(true);
+          this.callbacks.onGitMutated?.();
+          this.refreshActiveDiffAfterMutation();
+          showToast({ kind: "info", title: res.summary, message: repoPath }, 2200);
+        },
+      });
+      return;
+    }
+
+    if (action === "preview-diff") {
+      const mode = (actionEl.dataset.diffMode as GitDiffMode | undefined) ?? "unstaged";
+      if (
+        this.drawerMode === "diff" &&
+        this.activeDiffTarget?.path === repoPath &&
+        this.activeDiffTarget?.mode === mode
+      ) {
+        this.closeCommitDrawer();
+        return;
+      }
+      await this.openDiffDrawer(repoPath, mode);
+      return;
+    }
 
     if (action === "copy-path") {
       ev.stopPropagation();
@@ -2099,6 +2972,12 @@ export class GitView {
       return;
     }
 
+    if (action === "undo-last-commit") {
+      ev.stopPropagation();
+      await this.triggerUndoLastCommit();
+      return;
+    }
+
     if (action === "copy-hash") {
       ev.stopPropagation();
       const hash = actionEl.dataset.commitHash;
@@ -2111,7 +2990,7 @@ export class GitView {
     if (action === "select-commit") {
       const hash = actionEl.dataset.commitHash;
       if (!hash) return;
-      if (this.selectedCommitHash === hash) {
+      if (this.drawerMode === "commit" && this.selectedCommitHash === hash) {
         this.closeCommitDrawer();
         return;
       }
@@ -2124,9 +3003,15 @@ export class GitView {
     const projectId = store.uiState.activeProjectId;
     if (!projectId) return;
 
+    this.drawerMode = "commit";
     this.selectedCommitHash = hash;
+    this.selectedCommitNode = commit;
+    this.activeDiffTarget = null;
     this.syncSelectedCommitHighlight();
+    this.syncActiveDiffFileHighlight();
 
+    this.drawerBackBtnEl.classList.add("is-hidden");
+    this.drawerActionsEl.replaceChildren();
     this.drawerHashEl.textContent = commit?.shortHash ?? hash.slice(0, 7);
     this.drawerTitleEl.textContent = commit?.subject ?? "";
     this.drawerMetaEl.textContent = "加载文件清单...";
@@ -2138,10 +3023,22 @@ export class GitView {
     const seq = ++this.commitFilesReqSeq;
     try {
       const res = await api.getGitCommitFiles(projectId, hash);
-      if (seq !== this.commitFilesReqSeq || this.selectedCommitHash !== hash) return;
+      if (
+        seq !== this.commitFilesReqSeq ||
+        this.drawerMode !== "commit" ||
+        this.selectedCommitHash !== hash
+      ) {
+        return;
+      }
       this.renderCommitDrawerFiles(res);
     } catch (err) {
-      if (seq !== this.commitFilesReqSeq || this.selectedCommitHash !== hash) return;
+      if (
+        seq !== this.commitFilesReqSeq ||
+        this.drawerMode !== "commit" ||
+        this.selectedCommitHash !== hash
+      ) {
+        return;
+      }
       this.drawerMetaEl.textContent = "读取失败";
       this.drawerListEl.replaceChildren(
         createEl("div", { className: "git-drawer-loading", text: String(err) })
@@ -2152,7 +3049,7 @@ export class GitView {
   private renderCommitDrawerFiles(res: GitCommitFilesResult): void {
     this.drawerMetaEl.textContent = res.truncated
       ? `共 ${res.totalCount} 个文件（仅展示前 ${res.files.length} 个）`
-      : `改动 ${res.totalCount} 个文件`;
+      : `改动 ${res.totalCount} 个文件 · 点击文件查看 Diff`;
 
     if (res.files.length === 0) {
       this.drawerListEl.replaceChildren(
@@ -2165,14 +3062,20 @@ export class GitView {
     for (const f of res.files) {
       const kind = commitFileKind(f.status);
       const item = createEl("div", {
-        className: "git-drawer-item",
-        attrs: { "data-kind": kind, title: f.origPath ? `${f.origPath} → ${f.path}` : f.path },
+        className: "git-drawer-item is-clickable",
+        attrs: {
+          "data-kind": kind,
+          "data-drawer-action": "preview-commit-diff",
+          "data-repo-path": f.path,
+          "data-commit-hash": res.commitHash,
+          title: `${f.origPath ? `${f.origPath} → ${f.path}` : f.path}\n点击预览本次提交 Diff`,
+        },
       });
 
       const left = createEl("div", { className: "git-drawer-item-path" });
       left.appendChild(
         createEl("span", {
-          className: "git-status-badge",
+          className: "git-status-code",
           text: f.status,
           attrs: { "data-kind": kind },
         })
@@ -2218,20 +3121,187 @@ export class GitView {
     this.drawerListEl.replaceChildren(frag);
   }
 
-  private async handleDrawerClick(ev: MouseEvent): Promise<void> {
+  private async openDiffDrawer(
+    repoPath: string,
+    mode: GitDiffMode,
+    commitHash?: string | null,
+    fromCommit?: GitCommitNode | null
+  ): Promise<void> {
+    const projectId = store.uiState.activeProjectId;
+    if (!projectId) return;
+
+    this.drawerMode = "diff";
+    this.activeDiffTarget = { path: repoPath, mode, commitHash: commitHash ?? null, fromCommit };
+    if (mode !== "commit") {
+      this.selectedCommitHash = null;
+      this.selectedCommitNode = null;
+    }
+    this.syncSelectedCommitHighlight();
+    this.syncActiveDiffFileHighlight();
+
+    this.drawerBackBtnEl.classList.toggle("is-hidden", !fromCommit);
+    const modeLabel =
+      mode === "staged"
+        ? "已暂存 Diff"
+        : mode === "untracked"
+          ? "新文件预览"
+          : mode === "commit"
+            ? `${(commitHash ?? "").slice(0, 7)} Diff`
+            : "工作区 Diff";
+
+    this.drawerHashEl.textContent = modeLabel;
+    this.drawerTitleEl.textContent = repoPath;
+    this.drawerMetaEl.textContent = "加载 Diff...";
+    this.renderDiffDrawerHeaderActions(repoPath, mode);
+    this.drawerListEl.replaceChildren(
+      createEl("div", { className: "git-drawer-loading", text: "正在读取文件差异..." })
+    );
+    this.drawerEl.classList.remove("is-hidden");
+
+    const seq = ++this.diffReqSeq;
+    try {
+      const res = await api.getGitFileDiff(projectId, repoPath, mode, commitHash ?? null);
+      if (
+        seq !== this.diffReqSeq ||
+        this.drawerMode !== "diff" ||
+        this.activeDiffTarget?.path !== repoPath ||
+        this.activeDiffTarget?.mode !== mode
+      ) {
+        return;
+      }
+      this.renderDiffDrawer(res);
+    } catch (err) {
+      if (seq !== this.diffReqSeq || this.drawerMode !== "diff") return;
+      this.drawerMetaEl.textContent = "读取失败";
+      this.drawerListEl.replaceChildren(
+        createEl("div", { className: "git-drawer-loading", text: String(err) })
+      );
+    }
+  }
+
+  private renderDiffDrawerHeaderActions(repoPath: string, mode: GitDiffMode): void {
+    const frag = document.createDocumentFragment();
+    if (mode === "staged") {
+      frag.appendChild(
+        createEl("button", {
+          className: "git-mini-btn git-mini-op is-unstage",
+          text: "− 撤销暂存",
+          attrs: {
+            type: "button",
+            "data-diff-header-action": "unstage",
+            "data-repo-path": repoPath,
+          },
+        })
+      );
+    } else if (mode === "unstaged" || mode === "untracked") {
+      frag.appendChild(
+        createEl("button", {
+          className: "git-mini-btn git-mini-op is-stage",
+          text: "+ 暂存",
+          attrs: {
+            type: "button",
+            "data-diff-header-action": "stage",
+            "data-repo-path": repoPath,
+          },
+        })
+      );
+    }
+    frag.appendChild(
+      createEl("button", {
+        className: "git-mini-btn",
+        text: "IDE",
+        attrs: {
+          type: "button",
+          "data-diff-header-action": "open-file",
+          "data-repo-path": repoPath,
+        },
+      })
+    );
+    this.drawerActionsEl.replaceChildren(frag);
+  }
+
+  private renderDiffDrawer(res: GitDiffResult): void {
+    if (res.isBinary) {
+      this.drawerMetaEl.textContent = "二进制文件";
+      this.drawerListEl.replaceChildren(
+        createEl("div", {
+          className: "git-drawer-loading",
+          text: "该文件为二进制内容，无法以文本 Diff 形式预览。",
+        })
+      );
+      return;
+    }
+
+    const statParts: string[] = [];
+    if (res.additions > 0) statParts.push(`+${res.additions}`);
+    if (res.deletions > 0) statParts.push(`-${res.deletions}`);
+    if (res.truncated) statParts.push("已截断");
+    this.drawerMetaEl.textContent = statParts.length > 0 ? statParts.join(" ") : "无文本差异";
+
+    if (!res.diffText) {
+      this.drawerListEl.replaceChildren(
+        createEl("div", {
+          className: "git-drawer-loading",
+          text: "该文件当前无文本行差异（可能仅权限、换行符或空文件变更）。",
+        })
+      );
+      return;
+    }
+
+    const viewer = createEl("div", { className: "git-diff-viewer" });
+    const frag = document.createDocumentFragment();
+    for (const line of res.diffText.split("\n")) {
+      let cls = "git-diff-line is-ctx";
+      if (line.startsWith("@@")) {
+        cls = "git-diff-line is-hunk";
+      } else if (
+        line.startsWith("diff --git") ||
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ") ||
+        line.startsWith("new file") ||
+        line.startsWith("deleted file") ||
+        line.startsWith("rename ")
+      ) {
+        cls = "git-diff-line is-meta";
+      } else if (line.startsWith("+")) {
+        cls = "git-diff-line is-add";
+      } else if (line.startsWith("-")) {
+        cls = "git-diff-line is-del";
+      }
+      frag.appendChild(createEl("div", { className: cls, text: line || " " }));
+    }
+    if (res.truncated) {
+      frag.appendChild(
+        createEl("div", {
+          className: "git-diff-line is-meta",
+          text: "… Diff 内容较大已自动截断，完整内容请点击右上角「IDE」查看 …",
+        })
+      );
+    }
+    viewer.appendChild(frag);
+    this.drawerListEl.replaceChildren(viewer);
+  }
+
+  private async handleDrawerHeaderActionClick(ev: MouseEvent): Promise<void> {
     const target = ev.target as HTMLElement | null;
-    if (!target) return;
-    const btn = target.closest<HTMLButtonElement>("[data-drawer-action]");
+    const btn = target?.closest<HTMLButtonElement>("[data-diff-header-action]");
     if (!btn) return;
-    const action = btn.dataset.drawerAction;
+    const action = btn.dataset.diffHeaderAction;
     const repoPath = btn.dataset.repoPath;
     const projectId = store.uiState.activeProjectId;
-    if (!repoPath || !projectId) return;
+    if (!action || !repoPath || !projectId) return;
 
-    if (action === "copy-path") {
-      if (await copyToClipboard(repoPath)) {
-        showToast({ kind: "success", title: "已复制路径", message: repoPath }, 1800);
-      }
+    if (action === "stage") {
+      const res = await this.runGitMutation("stage", "暂存失败", () =>
+        api.gitStageFiles(projectId, [repoPath], false, this.onlyProjectSubdir)
+      );
+      if (res) showToast({ kind: "success", title: "已暂存 (git add)", message: repoPath }, 1600);
+    } else if (action === "unstage") {
+      const res = await this.runGitMutation("unstage", "撤销暂存失败", () =>
+        api.gitUnstageFiles(projectId, [repoPath], false, this.onlyProjectSubdir)
+      );
+      if (res) showToast({ kind: "info", title: "已撤销暂存", message: repoPath }, 1600);
     } else if (action === "open-file") {
       try {
         await api.openGitFileInEditor(projectId, repoPath);
@@ -2241,11 +3311,51 @@ export class GitView {
     }
   }
 
+  private async handleDrawerClick(ev: MouseEvent): Promise<void> {
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+    const actionEl = target.closest<HTMLElement>("[data-drawer-action]");
+    if (!actionEl) return;
+    const action = actionEl.dataset.drawerAction;
+    const repoPath = actionEl.dataset.repoPath;
+    const projectId = store.uiState.activeProjectId;
+    if (!repoPath || !projectId) return;
+
+    if (action === "copy-path") {
+      ev.stopPropagation();
+      if (await copyToClipboard(repoPath)) {
+        showToast({ kind: "success", title: "已复制路径", message: repoPath }, 1800);
+      }
+    } else if (action === "open-file") {
+      ev.stopPropagation();
+      try {
+        await api.openGitFileInEditor(projectId, repoPath);
+      } catch (err) {
+        showToast({ kind: "error", title: "IDE 打开文件失败", message: String(err) });
+      }
+    } else if (action === "preview-commit-diff") {
+      const commitHash = actionEl.dataset.commitHash ?? this.selectedCommitHash;
+      if (!commitHash) return;
+      await this.openDiffDrawer(repoPath, "commit", commitHash, this.selectedCommitNode);
+    }
+  }
+
   private syncSelectedCommitHighlight(): void {
     this.graphBodyEl
       .querySelectorAll<HTMLElement>(".git-commit-row[data-commit-hash]")
       .forEach((row) => {
         row.classList.toggle("is-selected", row.dataset.commitHash === this.selectedCommitHash);
       });
+  }
+
+  private syncActiveDiffFileHighlight(): void {
+    this.filesBodyEl.querySelectorAll<HTMLElement>(".git-file-row").forEach((row) => {
+      const match =
+        this.drawerMode === "diff" &&
+        this.activeDiffTarget?.mode !== "commit" &&
+        row.dataset.repoPath === this.activeDiffTarget?.path &&
+        row.dataset.diffMode === this.activeDiffTarget?.mode;
+      row.classList.toggle("is-diff-active", match);
+    });
   }
 }

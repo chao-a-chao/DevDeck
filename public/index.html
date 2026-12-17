@@ -635,125 +635,310 @@
               </div>
             </div>
 
-            <!-- Subpanel 2: Read-Only Git Changed Files Tree & Commit Branch Graph -->
+            <!-- Subpanel 2: Interactive Git Workbench (Unified Top Bar + Clean Outline + Bottom Dock Composer + Commit Graph) -->
             <div class="console-subpanel git-panel is-hidden" id="console-git-pane">
               <div class="git-unavailable is-hidden" id="git-unavailable-state"></div>
 
               <div class="git-workbench" id="git-workbench">
-                <!-- Left Column: Working Tree Changed Files -->
-                <div class="git-col git-files-col">
-                  <div class="git-col-header">
-                    <div class="git-col-title-group">
-                      <span class="git-col-title">改动文件</span>
-                      <span class="git-count-chip" id="git-files-count">0</span>
+                <!-- Unified Single-Row Top Git Command Bar (Scheme C · 3 Apple HIG Groups) -->
+                <div class="git-cmdbar" id="git-cmdbar" role="toolbar" aria-label="Git 操作工具栏">
+                  <!-- Group 1: Branch Selector & Calm Sync Context -->
+                  <div class="git-cmdbar-group is-leading">
+                    <button
+                      type="button"
+                      class="git-branch-trigger"
+                      id="btn-git-branches"
+                      title="切换或新建 Git 分支"
+                    >
+                      <svg class="git-cmd-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <circle cx="5" cy="3.5" r="1.6" stroke="currentColor" stroke-width="1.4" />
+                        <circle cx="11.5" cy="5" r="1.6" stroke="currentColor" stroke-width="1.4" />
+                        <circle cx="5" cy="12.5" r="1.6" stroke="currentColor" stroke-width="1.4" />
+                        <path
+                          d="M5 5.1v5.8M11.5 6.6c0 2.2-1.8 3.2-6.5 3.4"
+                          stroke="currentColor"
+                          stroke-width="1.4"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                      <span class="git-branch-trigger-label" id="git-branch-trigger-label">分支</span>
+                      <svg class="git-cmd-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                        <path
+                          d="M3 4.5L6 7.5L9 4.5"
+                          stroke="currentColor"
+                          stroke-width="1.4"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
+                    <span class="git-sync-status-chip is-hidden" id="git-sync-status-chip"></span>
+                    <span class="git-repo-state-chip is-hidden" id="git-repo-state-chip"></span>
+                  </div>
+
+                  <!-- Group 2: Monochrome Grouped Sync & Stash Commands -->
+                  <div class="git-cmdbar-group is-center">
+                    <div class="git-cmd-actions" role="group" aria-label="同步与储藏操作">
                       <button
                         type="button"
-                        class="btn btn-toggle btn-xs is-hidden"
+                        class="git-cmd-btn git-btn-pull"
+                        id="btn-git-pull"
+                        title="快进拉取远端更新 (git pull --ff-only)"
+                      >
+                        ↓ 拉取
+                      </button>
+                      <button
+                        type="button"
+                        class="git-cmd-btn git-btn-push"
+                        id="btn-git-push"
+                        title="推送本地提交至远端 (无上游时自动 push -u)"
+                      >
+                        ↑ 推送
+                      </button>
+                      <button
+                        type="button"
+                        class="git-cmd-btn"
+                        id="btn-git-fetch"
+                        title="拉取远端分支与提交状态 (git fetch --all --prune)"
+                      >
+                        Fetch
+                      </button>
+                      <button
+                        type="button"
+                        class="git-cmd-btn"
+                        id="btn-git-stash"
+                        title="Stash 储藏与恢复工作区改动"
+                      >
+                        储藏
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Group 3: Graph Scope, Tree Mode & Refresh -->
+                  <div class="git-cmdbar-group is-trailing">
+                    <div class="git-seg-group" id="git-branch-scope-group" role="group" aria-label="分支展示范围">
+                      <button type="button" class="git-seg-btn is-active" data-branch-scope="all">
+                        全部分支
+                      </button>
+                      <button type="button" class="git-seg-btn" data-branch-scope="current">
+                        当前分支
+                      </button>
+                    </div>
+                    <div class="git-seg-group" id="git-view-mode-group" role="group" aria-label="文件列表视图模式">
+                      <button type="button" class="git-seg-btn is-active" data-view-mode="tree" title="按目录树展示">
+                        树
+                      </button>
+                      <button type="button" class="git-seg-btn" data-view-mode="flat" title="平铺路径列表">
+                        平
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="git-icon-btn"
+                      id="btn-git-toggle-expand"
+                      title="全部折叠目录"
+                      aria-label="全部展开或折叠目录"
+                    >
+                      <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                        <path
+                          d="M3.5 2.6L7 5.6L10.5 2.6M3.5 11.4L7 8.4L10.5 11.4"
+                          stroke="currentColor"
+                          stroke-width="1.5"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="git-icon-btn"
+                      id="btn-git-refresh"
+                      title="立即刷新 Git 状态与分支树"
+                      aria-label="刷新 Git 状态"
+                    >
+                      <svg class="git-refresh-svg" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" aria-hidden="true">
+                        <path
+                          d="M12.9 8a4.9 4.9 0 1 1-1.35-3.35"
+                          stroke="currentColor"
+                          stroke-width="1.45"
+                          stroke-linecap="round"
+                        />
+                        <path
+                          d="M12 2.2v2.9H9.1"
+                          stroke="currentColor"
+                          stroke-width="1.45"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Two-Column Resizable Split Workspace -->
+                <div class="git-split-grid" id="git-split-grid">
+                  <!-- Left Column: Clean Outline File List + Bottom-Docked Commit Composer -->
+                  <div class="git-col git-files-col">
+                    <div class="git-pane-bar git-files-bar">
+                      <div class="git-stage-tabs" id="git-stage-tabs" role="tablist" aria-label="按暂存状态筛选文件"></div>
+                      <button
+                        type="button"
+                        class="git-scope-pill is-hidden"
                         id="btn-git-scope"
                         title="在 Monorepo 子包与整个 Git 仓库范围之间切换"
                       >
                         仅当前目录
                       </button>
                     </div>
-                    <div class="git-col-controls">
-                      <div class="git-seg-group" id="git-view-mode-group" role="group" aria-label="文件列表视图模式">
-                        <button type="button" class="git-seg-btn is-active" data-view-mode="tree" title="按目录树展示">
-                          目录树
-                        </button>
-                        <button type="button" class="git-seg-btn" data-view-mode="flat" title="平铺路径列表">
-                          平铺
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon"
-                        id="btn-git-toggle-expand"
-                        title="全部折叠目录"
-                      >
-                        <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
-                          <path
-                            d="M3.5 2.6L7 5.6L10.5 2.6M3.5 11.4L7 8.4L10.5 11.4"
-                            stroke="currentColor"
-                            stroke-width="1.5"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                          />
+
+                    <div class="git-search-bar">
+                      <div class="search-input-wrap">
+                        <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                          <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4" />
+                          <path d="M10.7 10.7L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
                         </svg>
-                      </button>
+                        <input
+                          type="search"
+                          id="git-file-search"
+                          class="input input-sm input-with-icon"
+                          placeholder="筛选改动文件 (Ctrl+F)..."
+                          autocomplete="off"
+                          spellcheck="false"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="git-files-body" id="git-files-body" role="tree" aria-label="Git 改动文件树"></div>
+
+                    <!-- Scheme B: Bottom-Docked Elevated Commit Composer -->
+                    <div class="git-composer-dock is-hidden" id="git-commit-box">
+                      <div class="git-composer-card">
+                        <textarea
+                          id="git-commit-input"
+                          class="git-commit-input"
+                          rows="2"
+                          placeholder="输入提交说明 (Ctrl+Enter 提交)..."
+                          autocomplete="off"
+                          spellcheck="false"
+                        ></textarea>
+                        <div class="git-commit-toolbar">
+                          <div class="git-composer-left">
+                            <label
+                              class="git-amend-toggle is-hidden"
+                              id="git-amend-wrap"
+                              title="修改并追加到最近一次本地未推送提交（仅限未 push 的 HEAD）"
+                            >
+                              <input type="checkbox" id="git-amend-check" />
+                              <span>Amend</span>
+                            </label>
+                            <span class="git-commit-hint" id="git-commit-hint"></span>
+                          </div>
+
+                          <div class="git-split-commit" id="git-split-commit">
+                            <button
+                              type="button"
+                              class="git-split-main"
+                              id="btn-git-commit"
+                              title="提交已暂存改动 (Ctrl+Enter)"
+                            >
+                              提交
+                            </button>
+                            <button
+                              type="button"
+                              class="git-split-caret"
+                              id="btn-git-commit-menu"
+                              aria-haspopup="menu"
+                              aria-expanded="false"
+                              aria-label="更多提交方式"
+                              title="选择提交或提交并推送"
+                            >
+                              <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                                <path
+                                  d="M3 4.5L6 7.5L9 4.5"
+                                  stroke="currentColor"
+                                  stroke-width="1.45"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                />
+                              </svg>
+                            </button>
+
+                            <div class="git-commit-popover is-hidden" id="git-commit-popover" role="menu">
+                              <button
+                                type="button"
+                                class="git-popover-item"
+                                id="btn-git-commit-menu-commit"
+                                role="menuitem"
+                              >
+                                <span class="git-popover-label" id="git-popover-commit-label">提交</span>
+                                <kbd class="git-popover-kbd">Ctrl+Enter</kbd>
+                              </button>
+                              <button
+                                type="button"
+                                class="git-popover-item"
+                                id="btn-git-commit-push"
+                                role="menuitem"
+                              >
+                                <span class="git-popover-label" id="git-popover-push-label">提交并推送</span>
+                                <kbd class="git-popover-kbd">Ctrl+Shift+Enter</kbd>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
-                  <div class="git-search-bar">
-                    <div class="search-input-wrap">
-                      <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-                        <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4" />
-                        <path d="M10.7 10.7L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                      </svg>
-                      <input
-                        type="search"
-                        id="git-file-search"
-                        class="input input-sm input-with-icon"
-                        placeholder="筛选改动文件 (Ctrl+F)..."
-                        autocomplete="off"
-                        spellcheck="false"
-                      />
+                  <!-- Draggable Vertical Divider between Changed Files & Commit Graph -->
+                  <div
+                    class="git-splitter"
+                    id="git-splitter"
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="拖动调整改动文件与提交分支树宽度（双击恢复默认比例）"
+                    aria-valuemin="15"
+                    aria-valuemax="78"
+                    aria-valuenow="38"
+                    tabindex="0"
+                    title="拖动调整左右栏宽度 · 双击恢复默认比例"
+                  ></div>
+
+                  <!-- Right Column: Calm Commit History Graph Canvas -->
+                  <div class="git-col git-graph-col">
+                    <div class="git-pane-bar git-graph-caption">
+                      <span class="git-pane-caption-title">提交历史</span>
+                      <span class="git-pane-caption-meta" id="git-graph-meta"></span>
                     </div>
-                  </div>
 
-                  <div class="git-files-body" id="git-files-body" role="tree" aria-label="Git 改动文件树"></div>
+                    <div class="git-graph-body" id="git-graph-body" aria-label="Git 提交历史分支图"></div>
 
-                  <div class="git-col-footer" id="git-files-footer">
-                    <span>工作区就绪</span>
-                  </div>
-                </div>
-
-                <!-- Right Column: Commit Branch Graph -->
-                <div class="git-col git-graph-col">
-                  <div class="git-col-header">
-                    <div class="git-col-title-group">
-                      <span class="git-col-title">提交分支树</span>
-                      <span class="git-sync-status-chip is-hidden" id="git-sync-status-chip"></span>
-                      <span class="git-repo-state-chip is-hidden" id="git-repo-state-chip"></span>
-                    </div>
-                    <div class="git-col-controls">
-                      <div class="git-seg-group" id="git-branch-scope-group" role="group" aria-label="分支展示范围">
-                        <button type="button" class="git-seg-btn is-active" data-branch-scope="all">
-                          全部分支
-                        </button>
-                        <button type="button" class="git-seg-btn" data-branch-scope="current">
-                          当前分支
+                    <div class="git-commit-drawer is-hidden" id="git-commit-drawer">
+                      <div class="git-drawer-header">
+                        <div class="git-drawer-heading">
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs is-hidden"
+                            id="btn-git-drawer-back"
+                            title="返回提交文件清单"
+                          >
+                            ← 返回
+                          </button>
+                          <span class="git-drawer-hash" id="git-drawer-hash"></span>
+                          <span class="git-drawer-title" id="git-drawer-title"></span>
+                          <span class="git-drawer-meta" id="git-drawer-meta"></span>
+                        </div>
+                        <div class="git-drawer-actions" id="git-drawer-actions"></div>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon"
+                          id="btn-git-drawer-close"
+                          title="关闭详情抽屉 (Esc)"
+                        >
+                          ✕
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        class="btn btn-secondary btn-xs"
-                        id="btn-git-refresh"
-                        title="立即刷新 Git 状态与分支树"
-                      >
-                        ↻ 刷新
-                      </button>
+                      <div class="git-drawer-list" id="git-drawer-list"></div>
                     </div>
-                  </div>
-
-                  <div class="git-graph-body" id="git-graph-body" aria-label="Git 提交历史分支图"></div>
-
-                  <div class="git-commit-drawer is-hidden" id="git-commit-drawer">
-                    <div class="git-drawer-header">
-                      <div class="git-drawer-heading">
-                        <span class="git-drawer-hash" id="git-drawer-hash"></span>
-                        <span class="git-drawer-title" id="git-drawer-title"></span>
-                        <span class="git-drawer-meta" id="git-drawer-meta"></span>
-                      </div>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon"
-                        id="btn-git-drawer-close"
-                        title="关闭提交文件清单 (Esc)"
-                      >
-                        ✕
-                      </button>
-                    </div>
-                    <div class="git-drawer-list" id="git-drawer-list"></div>
                   </div>
                 </div>
               </div>

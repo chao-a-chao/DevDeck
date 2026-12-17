@@ -171,9 +171,9 @@ export function formatDisplayPath(path: string, stripPrefix: string): string {
 // 2. Commit DAG Swimlane Layout Engine (SVG Curves & Node Coordinates)
 // ============================================================================
 
-export const GIT_GRAPH_ROW_HEIGHT = 30;
+export const GIT_GRAPH_ROW_HEIGHT = 32;
 export const GIT_GRAPH_LANE_WIDTH = 14;
-export const GIT_GRAPH_PAD_X = 11;
+export const GIT_GRAPH_PAD_X = 12;
 
 export const GIT_LANE_PALETTE = [
   "var(--git-lane-0)",
@@ -184,10 +184,10 @@ export const GIT_LANE_PALETTE = [
   "var(--git-lane-5)",
 ] as const;
 
-export const GIT_WORKTREE_COLOR = "var(--signal-warn)";
-export const GIT_STAGED_COLOR = "var(--signal-running)";
+export const GIT_WORKTREE_COLOR = "var(--text-muted)";
+export const GIT_STAGED_COLOR = "var(--git-staged)";
 
-export type GitVirtualNodeKind = "unstaged" | "staged";
+export type GitVirtualNodeKind = "worktree";
 
 export interface GitGraphEdge {
   d: string;
@@ -206,7 +206,8 @@ export interface GitGraphRow {
   cx: number;
   cy: number;
   color: string;
-  worktreeCount: number;
+  stagedCount: number;
+  unstagedCount: number;
   commit: GitCommitNode | null;
 }
 
@@ -268,7 +269,8 @@ export function computeCommitGraphLayout(
     hash: string;
     parents: string[];
     commit: GitCommitNode | null;
-    worktreeCount: number;
+    stagedCount: number;
+    unstagedCount: number;
   }
 
   const items: InputItem[] = [];
@@ -277,26 +279,15 @@ export function computeCommitGraphLayout(
   const unstagedCount = worktree?.unstagedCount ?? 0;
   const unpushedSet = new Set<string>(worktree?.unpushedHashes ?? []);
 
-  if (unstagedCount > 0) {
-    const parentTarget = stagedCount > 0 ? "__STAGED__" : headOid;
+  if (stagedCount > 0 || unstagedCount > 0) {
     items.push({
       isWorktree: true,
-      virtualKind: "unstaged",
-      hash: "__UNSTAGED__",
-      parents: parentTarget ? [parentTarget] : [],
-      commit: null,
-      worktreeCount: unstagedCount,
-    });
-  }
-
-  if (stagedCount > 0) {
-    items.push({
-      isWorktree: true,
-      virtualKind: "staged",
-      hash: "__STAGED__",
+      virtualKind: "worktree",
+      hash: "__WORKTREE__",
       parents: headOid ? [headOid] : [],
       commit: null,
-      worktreeCount: stagedCount,
+      stagedCount,
+      unstagedCount,
     });
   }
 
@@ -307,7 +298,8 @@ export function computeCommitGraphLayout(
       hash: commit.hash,
       parents: commit.parents,
       commit,
-      worktreeCount: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
     });
   }
 
@@ -350,12 +342,8 @@ export function computeCommitGraphLayout(
         dashed: primaryLane.dashed,
       });
 
-      // Keep distinct semantic colors for staged vs unstaged virtual nodes, and allocate a
-      // fresh real solid branch color once we enter HEAD from any dashed virtual edge.
-      if (item.virtualKind === "staged") {
-        nodeColor = GIT_STAGED_COLOR;
-      } else if (item.virtualKind === "unstaged") {
-        nodeColor = GIT_WORKTREE_COLOR;
+      if (item.virtualKind === "worktree") {
+        nodeColor = item.stagedCount > 0 && item.unstagedCount === 0 ? GIT_STAGED_COLOR : GIT_WORKTREE_COLOR;
       } else {
         nodeColor = primaryLane.dashed ? pickColor() : primaryLane.color;
       }
@@ -377,11 +365,11 @@ export function computeCommitGraphLayout(
         lanes.push(null);
       }
       nodeColor =
-        item.virtualKind === "staged"
-          ? GIT_STAGED_COLOR
-          : item.virtualKind === "unstaged"
-            ? GIT_WORKTREE_COLOR
-            : pickColor();
+        item.virtualKind === "worktree"
+          ? item.stagedCount > 0 && item.unstagedCount === 0
+            ? GIT_STAGED_COLOR
+            : GIT_WORKTREE_COLOR
+          : pickColor();
     }
 
     // Pass-through lanes stay straight from yTop -> yBot
@@ -477,7 +465,8 @@ export function computeCommitGraphLayout(
       cx: laneX(nodeCol),
       cy: yMid,
       color: nodeColor,
-      worktreeCount: item.worktreeCount,
+      stagedCount: item.stagedCount,
+      unstagedCount: item.unstagedCount,
       commit: item.commit,
     });
   }

@@ -65,8 +65,12 @@ async function bootstrap(): Promise<void> {
   const logView = new LogView({
     onEditProject: (proj) => modals.openProjectModal(proj),
   });
-  const gitView = new GitView();
-  const terminalView = new TerminalView({
+  let terminalView!: TerminalView;
+  const gitView = new GitView({
+    modals,
+    onGitMutated: () => terminalView?.refreshOnWakeOrFocus(),
+  });
+  terminalView = new TerminalView({
     onBranchDetected: () => gitView.refreshHeaderSummary(),
   });
   const portTable = new PortTableView();

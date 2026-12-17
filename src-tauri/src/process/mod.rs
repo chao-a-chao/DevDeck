@@ -7,17 +7,20 @@ use crate::env_win::{
     resolve_editor_command_for_target,
 };
 use crate::git::{
-    inspect_commit_files, inspect_git_snapshot, inspect_git_summary, resolve_repo_file_path,
-    reveal_file_in_explorer, GitCommitFilesResult, GitSnapshot, GitSummary,
+    commit_staged, create_and_switch_branch, discard_file_changes, fetch_remote,
+    get_head_commit_message, inspect_commit_files, inspect_file_diff, inspect_git_snapshot,
+    inspect_git_summary, list_branches, list_stashes, pull_current_branch, push_current_branch,
+    resolve_repo_file_path, resolve_repo_root, reveal_file_in_explorer, stage_files, stash_drop,
+    stash_pop_or_apply, stash_push, switch_branch, undo_last_commit, unstage_files,
+    GitActionResult, GitBranchInfo, GitCommitFilesResult, GitDiffResult, GitSnapshot,
+    GitStashEntry, GitSummary, GitUndoCommitResult,
 };
 use crate::ports::{
     elect_primary_port, kill_process_safe, list_listening_ports, precheck_port_conflict,
     rewrite_local_access_url, scan_raw_tcp_listeners, ManagedProjectOwnership, PortBinding,
     PortConflict, PortInfo,
 };
-use crate::process::job_win::{
-    spawn_detached_no_window, spawn_elevated_detached, spawn_in_job, ManagedJob,
-};
+use crate::process::job_win::{spawn_detached_no_window, spawn_in_job, ManagedJob};
 use crate::process::log_buffer::{
     extract_line_insight, BuildProgress, BuildSignal, ConflictHint, LineDecoder, LogLine,
     LogStream, LogStreamPayload, ProjectLogBuffer,
@@ -213,6 +216,8 @@ pub struct ProcessManager {
     app_handle: StdMutex<Option<AppHandle>>,
     last_tray_counts: StdMutex<Option<(usize, usize)>>,
     ctrl_c_helper_override: StdMutex<Option<PathBuf>>,
+    /// Per-repository exclusive async lock serializing all Git write/network mutations.
+    git_repo_locks: StdMutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
 impl ProcessManager {
@@ -247,6 +252,7 @@ impl ProcessManager {
             app_handle: StdMutex::new(None),
             last_tray_counts: StdMutex::new(None),
             ctrl_c_helper_override: StdMutex::new(None),
+            git_repo_locks: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -2238,9 +2244,9 @@ impl ProcessManager {
         }
     }
 
-    /// Open a managed project directory in the configured global IDE (supports optional UAC Admin elevation).
+    /// Open a managed project directory in the configured global IDE (normal user privileges, no UAC).
     pub async fn open_in_editor(&self, project_id: &str) -> Result<(), String> {
-        let (cwd, editor_cmd, as_admin, extra_paths) = {
+        let (cwd, editor_cmd, extra_paths) = {
             let cfg = self.config.read().await;
             let proj = cfg
                 .projects
@@ -2250,7 +2256,6 @@ impl ProcessManager {
             (
                 PathBuf::from(&proj.cwd),
                 cfg.settings.default_editor.clone(),
-                cfg.settings.open_editor_as_admin,
                 proj.extra_paths.clone(),
             )
         };
@@ -2264,11 +2269,7 @@ impl ProcessManager {
             env.remove("ELECTRON_RUN_AS_NODE");
             env.remove("VSCODE_DEV");
             let resolved = resolve_editor_command(&editor_cmd, &cwd, &env)?;
-            if as_admin {
-                spawn_elevated_detached(&resolved, &cwd)
-            } else {
-                spawn_detached_no_window(&resolved, &cwd, &env)
-            }
+            spawn_detached_no_window(&resolved, &cwd, &env)
         })
         .await
         .map_err(|e| format!("启动编辑器任务异常: {}", e))?
@@ -2337,13 +2338,13 @@ impl ProcessManager {
         .map_err(|e| format!("读取提交文件列表任务异常: {}", e))?
     }
 
-    /// Open a Git-tracked or changed file in the user's configured IDE.
+    /// Open a Git-tracked or changed file in the user's configured IDE (normal user privileges, no UAC).
     pub async fn open_git_file_in_editor(
         &self,
         project_id: &str,
         repo_rel_path: &str,
     ) -> Result<(), String> {
-        let (cwd, editor_cmd, as_admin, extra_paths, project_env) = {
+        let (cwd, editor_cmd, extra_paths, project_env) = {
             let cfg = self.config.read().await;
             let proj = cfg
                 .projects
@@ -2353,7 +2354,6 @@ impl ProcessManager {
             (
                 PathBuf::from(&proj.cwd),
                 cfg.settings.default_editor.clone(),
-                cfg.settings.open_editor_as_admin,
                 proj.extra_paths.clone(),
                 proj.env.clone(),
             )
@@ -2369,11 +2369,7 @@ impl ProcessManager {
             env.remove("ELECTRON_RUN_AS_NODE");
             env.remove("VSCODE_DEV");
             let resolved = resolve_editor_command_for_target(&editor_cmd, &cwd, &target, &env)?;
-            if as_admin {
-                spawn_elevated_detached(&resolved, &cwd)
-            } else {
-                spawn_detached_no_window(&resolved, &cwd, &env)
-            }
+            spawn_detached_no_window(&resolved, &cwd, &env)
         })
         .await
         .map_err(|e| format!("打开文件任务异常: {}", e))?
@@ -2395,6 +2391,247 @@ impl ProcessManager {
         })
         .await
         .map_err(|e| format!("在资源管理器定位文件异常: {}", e))?
+    }
+
+    async fn run_git_write_op<T, F>(&self, project_id: &str, op: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                PathBuf,
+                Vec<String>,
+                std::collections::BTreeMap<String, String>,
+            ) -> Result<T, String>
+            + Send
+            + 'static,
+    {
+        let (cwd, extra_paths, project_env) = self.load_project_fs_context(project_id).await?;
+        let cwd_probe = cwd.clone();
+        let extra_probe = extra_paths.clone();
+        let env_probe = project_env.clone();
+        let repo_root = tokio::task::spawn_blocking(move || {
+            resolve_repo_root(&cwd_probe, &extra_probe, &env_probe)
+        })
+        .await
+        .map_err(|e| format!("解析 Git 仓库根目录异常: {}", e))??;
+
+        let repo_lock = {
+            let mut map = self.git_repo_locks.lock().unwrap();
+            map.entry(repo_root)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+
+        let _guard = repo_lock.lock().await;
+        tokio::task::spawn_blocking(move || op(cwd, extra_paths, project_env))
+            .await
+            .map_err(|e| format!("执行 Git 操作任务异常: {}", e))?
+    }
+
+    pub async fn git_stage_files(
+        &self,
+        project_id: &str,
+        paths: Vec<String>,
+        all_in_scope: bool,
+        only_subdir: bool,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            stage_files(&cwd, &extra_paths, &project_env, &paths, all_in_scope, only_subdir)
+        })
+        .await
+    }
+
+    pub async fn git_unstage_files(
+        &self,
+        project_id: &str,
+        paths: Vec<String>,
+        all_in_scope: bool,
+        only_subdir: bool,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            unstage_files(&cwd, &extra_paths, &project_env, &paths, all_in_scope, only_subdir)
+        })
+        .await
+    }
+
+    pub async fn git_discard_files(
+        &self,
+        project_id: &str,
+        paths: Vec<String>,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            discard_file_changes(&cwd, &extra_paths, &project_env, &paths)
+        })
+        .await
+    }
+
+    pub async fn git_get_head_commit_message(&self, project_id: &str) -> Result<String, String> {
+        let (cwd, extra_paths, project_env) = self.load_project_fs_context(project_id).await?;
+        tokio::task::spawn_blocking(move || {
+            get_head_commit_message(&cwd, &extra_paths, &project_env)
+        })
+        .await
+        .map_err(|e| format!("读取上次提交说明异常: {}", e))?
+    }
+
+    pub async fn git_commit(
+        &self,
+        project_id: &str,
+        message: String,
+        amend: bool,
+        stage_all_if_empty: bool,
+        only_subdir: bool,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            commit_staged(
+                &cwd,
+                &extra_paths,
+                &project_env,
+                &message,
+                amend,
+                stage_all_if_empty,
+                only_subdir,
+            )
+        })
+        .await
+    }
+
+    pub async fn git_undo_last_commit(
+        &self,
+        project_id: &str,
+    ) -> Result<GitUndoCommitResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            undo_last_commit(&cwd, &extra_paths, &project_env)
+        })
+        .await
+    }
+
+    pub async fn git_push(&self, project_id: &str) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            push_current_branch(&cwd, &extra_paths, &project_env)
+        })
+        .await
+    }
+
+    pub async fn git_pull(&self, project_id: &str) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            pull_current_branch(&cwd, &extra_paths, &project_env)
+        })
+        .await
+    }
+
+    pub async fn git_fetch(&self, project_id: &str) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            fetch_remote(&cwd, &extra_paths, &project_env)
+        })
+        .await
+    }
+
+    pub async fn get_git_file_diff(
+        &self,
+        project_id: &str,
+        repo_rel_path: &str,
+        mode: &str,
+        commit_hash: Option<String>,
+    ) -> Result<GitDiffResult, String> {
+        let (cwd, extra_paths, project_env) = self.load_project_fs_context(project_id).await?;
+        let rel = repo_rel_path.to_string();
+        let mode_owned = mode.to_string();
+        tokio::task::spawn_blocking(move || {
+            inspect_file_diff(
+                &cwd,
+                &extra_paths,
+                &project_env,
+                &rel,
+                &mode_owned,
+                commit_hash.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("读取文件 Diff 异常: {}", e))?
+    }
+
+    pub async fn git_list_branches(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<GitBranchInfo>, String> {
+        let (cwd, extra_paths, project_env) = self.load_project_fs_context(project_id).await?;
+        tokio::task::spawn_blocking(move || list_branches(&cwd, &extra_paths, &project_env))
+            .await
+            .map_err(|e| format!("读取分支列表异常: {}", e))?
+    }
+
+    pub async fn git_switch_branch(
+        &self,
+        project_id: &str,
+        branch_name: String,
+        is_remote: bool,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            switch_branch(&cwd, &extra_paths, &project_env, &branch_name, is_remote)
+        })
+        .await
+    }
+
+    pub async fn git_create_branch(
+        &self,
+        project_id: &str,
+        new_branch: String,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            create_and_switch_branch(&cwd, &extra_paths, &project_env, &new_branch)
+        })
+        .await
+    }
+
+    pub async fn git_list_stashes(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<GitStashEntry>, String> {
+        let (cwd, extra_paths, project_env) = self.load_project_fs_context(project_id).await?;
+        tokio::task::spawn_blocking(move || list_stashes(&cwd, &extra_paths, &project_env))
+            .await
+            .map_err(|e| format!("读取 Stash 列表异常: {}", e))?
+    }
+
+    pub async fn git_stash_push(
+        &self,
+        project_id: &str,
+        message: Option<String>,
+        include_untracked: bool,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            stash_push(
+                &cwd,
+                &extra_paths,
+                &project_env,
+                message.as_deref(),
+                include_untracked,
+            )
+        })
+        .await
+    }
+
+    pub async fn git_stash_pop_or_apply(
+        &self,
+        project_id: &str,
+        stash_ref: String,
+        drop_after: bool,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            stash_pop_or_apply(&cwd, &extra_paths, &project_env, &stash_ref, drop_after)
+        })
+        .await
+    }
+
+    pub async fn git_stash_drop(
+        &self,
+        project_id: &str,
+        stash_ref: String,
+    ) -> Result<GitActionResult, String> {
+        self.run_git_write_op(project_id, move |cwd, extra_paths, project_env| {
+            stash_drop(&cwd, &extra_paths, &project_env, &stash_ref)
+        })
+        .await
     }
 
     pub(crate) async fn load_project_fs_context(

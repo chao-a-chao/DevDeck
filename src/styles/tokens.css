@@ -136,13 +136,37 @@
   --highlight-bg: rgba(251, 191, 36, 0.42);
   --highlight-fg: #ffffff;
 
-  /* Git Commit Graph Swimlane Palette (Dark Calibrated) */
-  --git-lane-0: #81a9ff;
-  --git-lane-1: #4ade80;
-  --git-lane-2: #67e8f9;
-  --git-lane-3: #fbbf24;
-  --git-lane-4: #c4b5fd;
-  --git-lane-5: #fb7185;
+  /* Git Workbench Morandi Calm Semantic Tokens (Dark, WCAG AA & >= 6.28:1 Verified) */
+  --git-staged: #78b89a;                  /* 8.05:1 on #131317 | 8.37:1 on #0e0e11 */
+  --git-staged-bg: rgba(120, 184, 154, 0.11);
+  --git-staged-border: rgba(120, 184, 154, 0.24);
+
+  --git-unstaged: #cbb07a;                /* 8.85:1 on #131317 */
+  --git-unstaged-bg: rgba(203, 176, 122, 0.10);
+  --git-unstaged-border: rgba(203, 176, 122, 0.24);
+
+  --git-untracked: #89acc9;               /* 7.77:1 on #131317 */
+  --git-untracked-bg: rgba(137, 172, 201, 0.10);
+  --git-untracked-border: rgba(137, 172, 201, 0.24);
+
+  --git-deleted: #cf808b;                 /* 6.28:1 on #131317 */
+  --git-deleted-bg: rgba(207, 128, 139, 0.11);
+  --git-deleted-border: rgba(207, 128, 139, 0.26);
+
+  --git-cmdbar-bg: #121318;
+  --git-composer-bg: #171920;
+  --git-composer-border: rgba(255, 255, 255, 0.10);
+  --git-head-row-bg: rgba(255, 255, 255, 0.036);
+  --git-unpushed-row-bg: rgba(137, 172, 201, 0.055);
+  --git-worktree-row-bg: rgba(255, 255, 255, 0.022);
+
+  /* Git Commit Graph Swimlane Palette (Dark Morandi Mineral Calibrated) */
+  --git-lane-0: #7b9ec0;
+  --git-lane-1: #78b89a;
+  --git-lane-2: #bfa778;
+  --git-lane-3: #a698c8;
+  --git-lane-4: #c68692;
+  --git-lane-5: #7fb2b0;
 
   /* Calibrated Dark ANSI 16-Color Terminal Palette (All Signals >= 4.64:1, Primary >= 7:1) */
   --ansi-0: #757c8a;  /* 4.64:1 on #0E0E11 */
@@ -317,13 +341,37 @@
   --highlight-bg: rgba(217, 119, 6, 0.28);
   --highlight-fg: #182026;
 
-  /* Git Commit Graph Swimlane Palette (Light WCAG Calibrated) */
-  --git-lane-0: #2563eb;
-  --git-lane-1: #15803d;
-  --git-lane-2: #0e7490;
-  --git-lane-3: #b45309;
-  --git-lane-4: #7e22ce;
-  --git-lane-5: #be123c;
+  /* Git Workbench Morandi Calm Semantic Tokens (Light, WCAG AA Verified) */
+  --git-staged: #2d6a52;                  /* 6.04:1 on #f7f9fb */
+  --git-staged-bg: rgba(45, 106, 82, 0.085);
+  --git-staged-border: rgba(45, 106, 82, 0.22);
+
+  --git-unstaged: #855d1c;                /* 5.56:1 on #f7f9fb */
+  --git-unstaged-bg: rgba(133, 93, 28, 0.085);
+  --git-unstaged-border: rgba(133, 93, 28, 0.22);
+
+  --git-untracked: #396187;               /* 6.15:1 on #f7f9fb */
+  --git-untracked-bg: rgba(57, 97, 135, 0.085);
+  --git-untracked-border: rgba(57, 97, 135, 0.22);
+
+  --git-deleted: #9e3545;                 /* 6.53:1 on #f7f9fb */
+  --git-deleted-bg: rgba(158, 53, 69, 0.085);
+  --git-deleted-border: rgba(158, 53, 69, 0.24);
+
+  --git-cmdbar-bg: var(--bg-table-head);
+  --git-composer-bg: var(--bg-elevated);
+  --git-composer-border: rgba(24, 32, 38, 0.12);
+  --git-head-row-bg: rgba(24, 32, 38, 0.036);
+  --git-unpushed-row-bg: rgba(57, 97, 135, 0.055);
+  --git-worktree-row-bg: rgba(24, 32, 38, 0.022);
+
+  /* Git Commit Graph Swimlane Palette (Light Morandi Mineral Calibrated) */
+  --git-lane-0: #4a6f96;
+  --git-lane-1: #3b765d;
+  --git-lane-2: #8c6b32;
+  --git-lane-3: #6c5b91;
+  --git-lane-4: #9a4a5b;
+  --git-lane-5: #3a7574;
 
   /* Calibrated Light ANSI 16-Color Foreground Palette (All Signals >= 4.75:1 on Light Canvases) */
   --ansi-0: #374151;

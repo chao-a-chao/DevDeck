@@ -2,6 +2,8 @@ import {
   api,
   type AppSettings,
   type DetectedIde,
+  type GitBranchInfo,
+  type GitStashEntry,
   type ProjectConfig,
   type ProjectGroup,
   type ScannedProject,
@@ -996,11 +998,6 @@ export class ModalManager {
     editorRow.append(editorInput, browseEditorBtn, detectEditorBtn);
     editorField.append(editorRow, editorHint, editorPresets);
 
-    const openEditorAsAdmin = makeSettingsToggle(
-      "以系统管理员权限打开 IDE（UAC 提权）",
-      s.openEditorAsAdmin ?? true
-    );
-
     const minimizeTray = makeSettingsToggle(
       "关闭窗口时最小化到系统托盘",
       s.minimizeToTray
@@ -1041,7 +1038,6 @@ export class ModalManager {
     body.append(
       themeSection,
       editorField,
-      openEditorAsAdmin.row,
       minimizeTray.row,
       releaseWebview.row,
       injectEnv.row,
@@ -1071,7 +1067,6 @@ export class ModalManager {
       const nextSettings: AppSettings = {
         theme: selectedTheme,
         defaultEditor: normalizeEditorAddress(editorInput.value) || "code",
-        openEditorAsAdmin: openEditorAsAdmin.input.checked,
         minimizeToTray: minimizeTray.input.checked,
         releaseWebviewOnTray: releaseWebview.input.checked,
         injectFullstackEnv: injectEnv.input.checked,
@@ -1219,6 +1214,585 @@ export class ModalManager {
 
     shell.append(header, body, footer);
     this.presentModal(shell, cancelBtn);
+  }
+
+  openConfirmModal(opts: {
+    title: string;
+    description: string;
+    noticeTitle?: string;
+    noticeBody?: string;
+    confirmLabel: string;
+    busyLabel?: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void>;
+  }): void {
+    this.resetCloseCleanup();
+    this.closeLocked = false;
+    this.onCancelOverride = null;
+
+    const shell = createEl("div", { className: "modal-shell" });
+
+    const header = createEl("div", { className: "modal-header" });
+    header.appendChild(createEl("h2", { className: "modal-title", text: opts.title }));
+    const closeBtn = createEl("button", {
+      className: "btn btn-ghost btn-icon",
+      text: "✕",
+      attrs: { type: "button", title: "关闭" },
+    });
+    closeBtn.addEventListener("click", () => this.requestCancel());
+    header.appendChild(closeBtn);
+
+    const body = createEl("div", { className: "modal-body" });
+    body.appendChild(createEl("p", { className: "confirm-desc", text: opts.description }));
+
+    if (opts.noticeTitle || opts.noticeBody) {
+      const box = createEl("div", {
+        className: opts.danger ? "delete-warn-notice git-confirm-notice" : "delete-safe-notice",
+      });
+      if (opts.noticeTitle) {
+        box.appendChild(createEl("div", { className: "git-confirm-notice-title", text: opts.noticeTitle }));
+      }
+      if (opts.noticeBody) {
+        box.appendChild(createEl("div", { className: "git-confirm-notice-body", text: opts.noticeBody }));
+      }
+      body.appendChild(box);
+    }
+
+    const footer = createEl("div", { className: "modal-footer" });
+    footer.appendChild(createEl("div"));
+    const footerRight = createEl("div", { className: "modal-footer-right" });
+    const cancelBtn = createEl("button", {
+      className: "btn btn-ghost",
+      text: "取消",
+      attrs: { type: "button" },
+    });
+    cancelBtn.addEventListener("click", () => this.requestCancel());
+
+    const confirmBtn = createEl("button", {
+      className: opts.danger ? "btn btn-danger" : "btn btn-primary",
+      text: opts.confirmLabel,
+      attrs: { type: "button" },
+    });
+    confirmBtn.addEventListener("click", async () => {
+      if (confirmBtn.disabled) return;
+      this.closeLocked = true;
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      closeBtn.disabled = true;
+      confirmBtn.textContent = opts.busyLabel ?? "执行中...";
+      try {
+        await opts.onConfirm();
+        this.closeLocked = false;
+        this.close();
+      } catch (err) {
+        this.closeLocked = false;
+        confirmBtn.disabled = false;
+        cancelBtn.disabled = false;
+        closeBtn.disabled = false;
+        confirmBtn.textContent = opts.confirmLabel;
+        showToast({ kind: "error", title: "操作失败", message: String(err) });
+      }
+    });
+
+    footerRight.append(cancelBtn, confirmBtn);
+    footer.appendChild(footerRight);
+    shell.append(header, body, footer);
+    this.presentModal(shell, opts.danger ? cancelBtn : confirmBtn);
+  }
+
+  openGitBranchModal(opts: {
+    projectId: string;
+    currentBranch: string;
+    hasDirtyWorktree: boolean;
+    onOpenStash?: () => void;
+    onMutated: () => Promise<void>;
+  }): void {
+    this.resetCloseCleanup();
+    this.closeLocked = false;
+    this.onCancelOverride = null;
+
+    const shell = createEl("div", { className: "modal-shell modal-shell-wide" });
+
+    const header = createEl("div", { className: "modal-header" });
+    const titleWrap = createEl("div", { className: "git-modal-title-wrap" });
+    titleWrap.appendChild(createEl("h2", { className: "modal-title", text: "分支管理与快速切换" }));
+    titleWrap.appendChild(
+      createEl("span", { className: "git-modal-current-chip", text: opts.currentBranch })
+    );
+    header.appendChild(titleWrap);
+    const closeBtn = createEl("button", {
+      className: "btn btn-ghost btn-icon",
+      text: "✕",
+      attrs: { type: "button", title: "关闭" },
+    });
+    closeBtn.addEventListener("click", () => this.requestCancel());
+    header.appendChild(closeBtn);
+
+    const body = createEl("div", { className: "modal-body git-modal-body" });
+
+    // Create new branch form
+    const createForm = createEl("form", { className: "git-modal-create-row" });
+    const newBranchInput = createEl("input", {
+      className: "input input-sm input-mono",
+      attrs: {
+        type: "text",
+        placeholder: "输入新分支名称（例如 feat/login），基于当前 HEAD 新建并切换...",
+        autocomplete: "off",
+        spellcheck: "false",
+      },
+    });
+    const createBtn = createEl("button", {
+      className: "btn btn-secondary btn-sm",
+      text: "+ 新建并切换",
+      attrs: { type: "submit" },
+    });
+    createForm.append(newBranchInput, createBtn);
+    body.appendChild(createForm);
+
+    if (opts.hasDirtyWorktree) {
+      const dirtyHint = createEl("div", { className: "git-modal-dirty-bar" });
+      dirtyHint.appendChild(
+        createEl("span", {
+          text: "当前工作区有未提交改动；若目标分支存在文件冲突，建议先储藏 (Stash) 再切换。",
+        })
+      );
+      if (opts.onOpenStash) {
+        const goStashBtn = createEl("button", {
+          className: "btn btn-ghost btn-xs",
+          text: "去 Stash 储藏 →",
+          attrs: { type: "button" },
+        });
+        goStashBtn.addEventListener("click", () => {
+          opts.onOpenStash?.();
+        });
+        dirtyHint.appendChild(goStashBtn);
+      }
+      body.appendChild(dirtyHint);
+    }
+
+    // Filter input
+    const filterInput = createEl("input", {
+      className: "input input-sm",
+      attrs: {
+        type: "search",
+        placeholder: "筛选本地或远端分支...",
+        autocomplete: "off",
+        spellcheck: "false",
+      },
+    });
+    body.appendChild(filterInput);
+
+    const listHost = createEl("div", { className: "git-modal-list" });
+    listHost.appendChild(createEl("div", { className: "git-drawer-loading", text: "正在加载分支列表..." }));
+    body.appendChild(listHost);
+
+    let allBranches: GitBranchInfo[] = [];
+    let busy = false;
+
+    const setBusy = (next: boolean): void => {
+      busy = next;
+      this.closeLocked = next;
+      closeBtn.disabled = next;
+      createBtn.disabled = next;
+      newBranchInput.disabled = next;
+      listHost.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+        b.disabled = next || b.dataset.alwaysDisabled === "true";
+      });
+    };
+
+    const renderList = (): void => {
+      const q = filterInput.value.trim().toLowerCase();
+      const filtered = q
+        ? allBranches.filter(
+            (b) =>
+              b.name.toLowerCase().includes(q) ||
+              (b.upstream && b.upstream.toLowerCase().includes(q)) ||
+              b.subject.toLowerCase().includes(q)
+          )
+        : allBranches;
+
+      if (filtered.length === 0) {
+        listHost.replaceChildren(
+          createEl("div", {
+            className: "git-drawer-loading",
+            text: q ? `没有匹配「${filterInput.value.trim()}」的分支` : "当前仓库尚无分支记录",
+          })
+        );
+        return;
+      }
+
+      const locals = filtered.filter((b) => !b.isRemote);
+      const remotes = filtered.filter((b) => b.isRemote);
+      const frag = document.createDocumentFragment();
+
+      const appendGroup = (label: string, items: GitBranchInfo[]): void => {
+        if (items.length === 0) return;
+        frag.appendChild(
+          createEl("div", {
+            className: "git-modal-group-label",
+            text: `${label} (${items.length})`,
+          })
+        );
+        for (const br of items) {
+          const row = createEl("div", {
+            className: `git-modal-item${br.isCurrent ? " is-current" : ""}`,
+          });
+          const main = createEl("div", { className: "git-modal-item-main" });
+          const top = createEl("div", { className: "git-modal-item-top" });
+          top.appendChild(
+            createEl("span", {
+              className: "git-modal-item-name",
+              text: br.name,
+            })
+          );
+          if (br.isCurrent) {
+            top.appendChild(
+              createEl("span", { className: "git-ref-badge", text: "当前", attrs: { "data-ref-kind": "head" } })
+            );
+          } else if (br.isRemote) {
+            top.appendChild(
+              createEl("span", { className: "git-ref-badge", text: "远端", attrs: { "data-ref-kind": "remote" } })
+            );
+          }
+          if (br.upstream) {
+            top.appendChild(
+              createEl("span", { className: "git-modal-item-upstream", text: `→ ${br.upstream}` })
+            );
+          }
+          main.appendChild(top);
+          main.appendChild(
+            createEl("div", {
+              className: "git-modal-item-sub",
+              text: `${br.shortHash} · ${br.subject || "(无提交说明)"}`,
+            })
+          );
+
+          const actions = createEl("div", { className: "git-modal-item-actions" });
+          if (!br.isCurrent) {
+            const switchBtn = createEl("button", {
+              className: "btn btn-secondary btn-xs",
+              text: br.isRemote ? "检出跟踪" : "切换",
+              attrs: { type: "button" },
+            });
+            switchBtn.addEventListener("click", async () => {
+              if (busy) return;
+              setBusy(true);
+              switchBtn.textContent = "切换中...";
+              try {
+                const res = await api.gitSwitchBranch(opts.projectId, br.name, br.isRemote);
+                await opts.onMutated();
+                setBusy(false);
+                this.close();
+                showToast(
+                  { kind: "success", title: res.summary, message: res.detail ?? "" },
+                  2400
+                );
+              } catch (err) {
+                setBusy(false);
+                switchBtn.textContent = br.isRemote ? "检出跟踪" : "切换";
+                showToast({ kind: "error", title: "切换分支失败", message: String(err) });
+              }
+            });
+            actions.appendChild(switchBtn);
+          }
+
+          row.append(main, actions);
+          frag.appendChild(row);
+        }
+      };
+
+      appendGroup("本地分支", locals);
+      appendGroup("远端分支", remotes);
+      listHost.replaceChildren(frag);
+    };
+
+    filterInput.addEventListener("input", () => renderList());
+
+    createForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (busy) return;
+      const name = newBranchInput.value.trim();
+      if (!name) {
+        newBranchInput.focus();
+        return;
+      }
+      setBusy(true);
+      createBtn.textContent = "创建中...";
+      try {
+        const res = await api.gitCreateBranch(opts.projectId, name);
+        await opts.onMutated();
+        setBusy(false);
+        this.close();
+        showToast({ kind: "success", title: res.summary, message: "" }, 2400);
+      } catch (err) {
+        setBusy(false);
+        createBtn.textContent = "+ 新建并切换";
+        showToast({ kind: "error", title: "新建分支失败", message: String(err) });
+      }
+    });
+
+    const footer = createEl("div", { className: "modal-footer" });
+    footer.appendChild(
+      createEl("span", {
+        className: "field-hint",
+        text: "检出远端分支会自动创建并跟踪对应本地分支",
+      })
+    );
+    const doneBtn = createEl("button", {
+      className: "btn btn-ghost",
+      text: "关闭",
+      attrs: { type: "button" },
+    });
+    doneBtn.addEventListener("click", () => this.requestCancel());
+    footer.appendChild(doneBtn);
+
+    shell.append(header, body, footer);
+    this.presentModal(shell, filterInput);
+
+    void api
+      .gitListBranches(opts.projectId)
+      .then((list) => {
+        allBranches = list;
+        renderList();
+      })
+      .catch((err) => {
+        listHost.replaceChildren(
+          createEl("div", { className: "git-drawer-loading", text: `读取分支失败: ${String(err)}` })
+        );
+      });
+  }
+
+  openGitStashModal(opts: {
+    projectId: string;
+    hasDirtyWorktree: boolean;
+    onMutated: () => Promise<void>;
+  }): void {
+    this.resetCloseCleanup();
+    this.closeLocked = false;
+    this.onCancelOverride = null;
+
+    const shell = createEl("div", { className: "modal-shell modal-shell-wide" });
+
+    const header = createEl("div", { className: "modal-header" });
+    header.appendChild(createEl("h2", { className: "modal-title", text: "Stash 储藏栈管理" }));
+    const closeBtn = createEl("button", {
+      className: "btn btn-ghost btn-icon",
+      text: "✕",
+      attrs: { type: "button", title: "关闭" },
+    });
+    closeBtn.addEventListener("click", () => this.requestCancel());
+    header.appendChild(closeBtn);
+
+    const body = createEl("div", { className: "modal-body git-modal-body" });
+
+    // Stash push form
+    const pushSection = createEl("form", { className: "git-stash-push-box" });
+    const msgInput = createEl("input", {
+      className: "input input-sm",
+      attrs: {
+        type: "text",
+        placeholder: opts.hasDirtyWorktree
+          ? "可选：输入储藏备注（例如：临时修线上 bug）..."
+          : "当前工作区干净，无可储藏改动",
+        autocomplete: "off",
+      },
+    });
+    const untrackedLabel = createEl("label", { className: "git-inline-check" });
+    const untrackedCheck = createEl("input", { attrs: { type: "checkbox" } });
+    untrackedCheck.checked = true;
+    untrackedLabel.append(untrackedCheck, createEl("span", { text: "含未跟踪文件 (-u)" }));
+
+    const pushBtn = createEl("button", {
+      className: "btn btn-secondary btn-sm",
+      text: "储藏当前改动",
+      attrs: { type: "submit" },
+    });
+    msgInput.disabled = !opts.hasDirtyWorktree;
+    untrackedCheck.disabled = !opts.hasDirtyWorktree;
+    pushBtn.disabled = !opts.hasDirtyWorktree;
+
+    const pushControls = createEl("div", { className: "git-stash-push-controls" });
+    pushControls.append(untrackedLabel, pushBtn);
+    pushSection.append(msgInput, pushControls);
+    body.appendChild(pushSection);
+
+    const listHost = createEl("div", { className: "git-modal-list" });
+    listHost.appendChild(createEl("div", { className: "git-drawer-loading", text: "正在加载 Stash 列表..." }));
+    body.appendChild(listHost);
+
+    let busy = false;
+    let pendingDropRef: string | null = null;
+    let stashes: GitStashEntry[] = [];
+
+    const setBusy = (next: boolean): void => {
+      busy = next;
+      this.closeLocked = next;
+      closeBtn.disabled = next;
+      pushBtn.disabled = next || !opts.hasDirtyWorktree;
+      listHost.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+        b.disabled = next;
+      });
+    };
+
+    const reloadStashes = async (): Promise<void> => {
+      try {
+        stashes = await api.gitListStashes(opts.projectId);
+        renderList();
+      } catch (err) {
+        listHost.replaceChildren(
+          createEl("div", { className: "git-drawer-loading", text: `读取 Stash 失败: ${String(err)}` })
+        );
+      }
+    };
+
+    const renderList = (): void => {
+      if (stashes.length === 0) {
+        listHost.replaceChildren(
+          createEl("div", { className: "git-drawer-loading", text: "当前没有任何 Stash 储藏记录" })
+        );
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const st of stashes) {
+        const row = createEl("div", { className: "git-modal-item" });
+        const main = createEl("div", { className: "git-modal-item-main" });
+        const top = createEl("div", { className: "git-modal-item-top" });
+        top.appendChild(
+          createEl("span", {
+            className: "git-ref-badge",
+            text: st.reference,
+            attrs: { "data-ref-kind": "branch" },
+          })
+        );
+        top.appendChild(createEl("span", { className: "git-modal-item-upstream", text: st.relativeTime }));
+        main.appendChild(top);
+        main.appendChild(createEl("div", { className: "git-modal-item-sub", text: st.message }));
+
+        const actions = createEl("div", { className: "git-modal-item-actions" });
+
+        const popBtn = createEl("button", {
+          className: "btn btn-secondary btn-xs",
+          text: "Pop 恢复",
+          attrs: { type: "button", title: "恢复该储藏并从列表移除 (git stash pop)" },
+        });
+        popBtn.addEventListener("click", async () => {
+          if (busy) return;
+          setBusy(true);
+          popBtn.textContent = "恢复中...";
+          try {
+            const res = await api.gitStashPopOrApply(opts.projectId, st.reference, true);
+            await opts.onMutated();
+            setBusy(false);
+            this.close();
+            showToast({ kind: "success", title: res.summary, message: "" }, 2400);
+          } catch (err) {
+            setBusy(false);
+            popBtn.textContent = "Pop 恢复";
+            showToast({ kind: "error", title: "恢复 Stash 失败", message: String(err) });
+          }
+        });
+
+        const applyBtn = createEl("button", {
+          className: "btn btn-ghost btn-xs",
+          text: "仅应用",
+          attrs: { type: "button", title: "应用该储藏但保留在列表中 (git stash apply)" },
+        });
+        applyBtn.addEventListener("click", async () => {
+          if (busy) return;
+          setBusy(true);
+          applyBtn.textContent = "应用中...";
+          try {
+            const res = await api.gitStashPopOrApply(opts.projectId, st.reference, false);
+            await opts.onMutated();
+            setBusy(false);
+            this.close();
+            showToast({ kind: "success", title: res.summary, message: "" }, 2400);
+          } catch (err) {
+            setBusy(false);
+            applyBtn.textContent = "仅应用";
+            showToast({ kind: "error", title: "应用 Stash 失败", message: String(err) });
+          }
+        });
+
+        const isConfirmingDrop = pendingDropRef === st.reference;
+        const dropBtn = createEl("button", {
+          className: isConfirmingDrop ? "btn btn-danger btn-xs" : "btn btn-ghost btn-xs",
+          text: isConfirmingDrop ? "确认删除?" : "删除",
+          attrs: { type: "button", title: "永久删除该条 Stash 记录 (git stash drop)" },
+        });
+        dropBtn.addEventListener("click", async () => {
+          if (busy) return;
+          if (pendingDropRef !== st.reference) {
+            pendingDropRef = st.reference;
+            renderList();
+            return;
+          }
+          setBusy(true);
+          dropBtn.textContent = "删除中...";
+          try {
+            const res = await api.gitStashDrop(opts.projectId, st.reference);
+            pendingDropRef = null;
+            await opts.onMutated();
+            await reloadStashes();
+            setBusy(false);
+            showToast({ kind: "info", title: res.summary, message: "" }, 2200);
+          } catch (err) {
+            setBusy(false);
+            pendingDropRef = null;
+            renderList();
+            showToast({ kind: "error", title: "删除 Stash 失败", message: String(err) });
+          }
+        });
+
+        actions.append(popBtn, applyBtn, dropBtn);
+        row.append(main, actions);
+        frag.appendChild(row);
+      }
+
+      listHost.replaceChildren(frag);
+    };
+
+    pushSection.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (busy || !opts.hasDirtyWorktree) return;
+      setBusy(true);
+      pushBtn.textContent = "储藏中...";
+      try {
+        const res = await api.gitStashPush(
+          opts.projectId,
+          msgInput.value.trim() || null,
+          untrackedCheck.checked
+        );
+        await opts.onMutated();
+        setBusy(false);
+        this.close();
+        showToast({ kind: "success", title: res.summary, message: res.detail ?? "" }, 2400);
+      } catch (err) {
+        setBusy(false);
+        pushBtn.textContent = "储藏当前改动";
+        showToast({ kind: "error", title: "Stash 储藏失败", message: String(err) });
+      }
+    });
+
+    const footer = createEl("div", { className: "modal-footer" });
+    footer.appendChild(
+      createEl("span", {
+        className: "field-hint",
+        text: "点击「删除」需再次点击确认，避免误删储藏内容",
+      })
+    );
+    const doneBtn = createEl("button", {
+      className: "btn btn-ghost",
+      text: "关闭",
+      attrs: { type: "button" },
+    });
+    doneBtn.addEventListener("click", () => this.requestCancel());
+    footer.appendChild(doneBtn);
+
+    shell.append(header, body, footer);
+    this.presentModal(shell, opts.hasDirtyWorktree ? msgInput : doneBtn);
+    void reloadStashes();
   }
 }
 

@@ -81,16 +81,12 @@ mod win_impl {
     use uuid::Uuid;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
-        INVALID_HANDLE_VALUE, TRUE,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, TRUE,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
     use windows::Win32::System::JobObjects::{
@@ -109,10 +105,6 @@ mod win_impl {
         PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     };
-    use windows::Win32::UI::Shell::{
-        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     const STILL_ACTIVE: u32 = 259;
 
@@ -699,65 +691,10 @@ mod win_impl {
         }
         Ok(())
     }
-
-    /// Launch an external GUI IDE elevated as Windows Administrator via standard Shell `runas` UAC.
-    /// Uses `SW_HIDE` for `.cmd`/`.bat` wrappers so elevated `cmd.exe` does not flash a black console,
-    /// and `SW_SHOWNORMAL` for direct GUI `.exe` applications.
-    pub fn spawn_elevated_detached(resolved: &ResolvedCommand, cwd: &Path) -> Result<(), String> {
-        struct ComGuard(bool);
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-
-        let com_ok = unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
-        };
-        let _com_guard = ComGuard(com_ok);
-
-        let verb_w = to_wide_null("runas");
-        let file_w = to_wide_null(&resolved.application.to_string_lossy());
-        let params_w = to_wide_null(&resolved.parameters);
-        let cwd_w = to_wide_null(&cwd.to_string_lossy());
-
-        let mut sei = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpVerb: PCWSTR(verb_w.as_ptr()),
-            lpFile: PCWSTR(file_w.as_ptr()),
-            lpParameters: if resolved.parameters.is_empty() {
-                PCWSTR::null()
-            } else {
-                PCWSTR(params_w.as_ptr())
-            },
-            lpDirectory: PCWSTR(cwd_w.as_ptr()),
-            nShow: if resolved.is_batch {
-                SW_HIDE.0
-            } else {
-                SW_SHOWNORMAL.0
-            },
-            ..Default::default()
-        };
-
-        unsafe { ShellExecuteExW(&mut sei) }.map_err(|err| {
-            if err.code() == ERROR_CANCELLED.to_hresult() {
-                "已取消系统管理员权限授权（UAC）".to_string()
-            } else {
-                format!(
-                    "以管理员权限启动 {} 失败: {}",
-                    resolved.resolved_path.display(),
-                    err
-                )
-            }
-        })
-    }
 }
 
 #[cfg(windows)]
 pub use win_impl::{
-    query_process_create_time, spawn_detached_no_window, spawn_elevated_detached, spawn_in_job,
-    ManagedJob, SpawnedJobProcess,
+    query_process_create_time, spawn_detached_no_window, spawn_in_job, ManagedJob,
+    SpawnedJobProcess,
 };

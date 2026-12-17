@@ -66,8 +66,6 @@ pub struct AppSettings {
     #[serde(default = "default_editor")]
     pub default_editor: String,
     #[serde(default = "default_true")]
-    pub open_editor_as_admin: bool,
-    #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub release_webview_on_tray: bool,
@@ -106,7 +104,6 @@ impl Default for AppSettings {
         Self {
             theme: default_theme(),
             default_editor: default_editor(),
-            open_editor_as_admin: true,
             minimize_to_tray: true,
             release_webview_on_tray: true,
             max_log_lines: default_max_log_lines(),
@@ -215,6 +212,8 @@ pub struct UiState {
     pub git_view_mode: String,
     #[serde(default = "default_true")]
     pub git_all_branches: bool,
+    #[serde(default = "default_git_split_ratio")]
+    pub git_split_ratio: f64,
     #[serde(default = "default_terminal_shell")]
     pub terminal_shell: String,
     #[serde(default)]
@@ -233,6 +232,20 @@ fn default_git_view_mode() -> String {
     "tree".to_string()
 }
 
+pub const DEFAULT_GIT_SPLIT_RATIO: f64 = 0.38;
+
+fn default_git_split_ratio() -> f64 {
+    DEFAULT_GIT_SPLIT_RATIO
+}
+
+pub fn clamp_git_split_ratio(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(0.15, 0.78)
+    } else {
+        DEFAULT_GIT_SPLIT_RATIO
+    }
+}
+
 fn default_terminal_shell() -> String {
     "powershell".to_string()
 }
@@ -248,6 +261,7 @@ impl Default for UiState {
             console_sub_tab: default_console_sub_tab(),
             git_view_mode: default_git_view_mode(),
             git_all_branches: true,
+            git_split_ratio: default_git_split_ratio(),
             terminal_shell: default_terminal_shell(),
             sidebar_collapsed: false,
         }
@@ -338,6 +352,7 @@ impl ConfigStore {
                             st.window = None;
                         }
                     }
+                    st.git_split_ratio = clamp_git_split_ratio(st.git_split_ratio);
                     st
                 }
                 Err(_) => UiState::default(),
@@ -353,6 +368,7 @@ impl ConfigStore {
                 sanitized.window = None;
             }
         }
+        sanitized.git_split_ratio = clamp_git_split_ratio(sanitized.git_split_ratio);
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| format!("序列化界面状态失败: {}", e))?;
         atomic_write(&self.ui_state_path(), json.as_bytes())
@@ -536,9 +552,12 @@ mod tests {
         store.save_ui_state(&bad_ui).unwrap();
         assert!(store.load_ui_state().window.is_none());
 
-        // Legacy workspace.json containing removed port-ready trigger fields must still load cleanly
+        // Legacy workspace.json containing removed port-ready trigger or openEditorAsAdmin fields must still load cleanly
         let legacy_json = r#"{
             "version": 1,
+            "settings": {
+                "openEditorAsAdmin": true
+            },
             "groups": [{
                 "id": "grp_legacy",
                 "name": "旧分组",
@@ -601,16 +620,29 @@ mod tests {
         assert!(is_light_theme("pale-sage"));
         assert!(is_light_theme("warm-oat"));
 
-        // UiState sidebar_collapsed defaults false on legacy JSON and persists when true
+        // UiState sidebar_collapsed defaults false and git_split_ratio defaults 0.38 on legacy JSON
         let legacy_ui_json = r#"{ "activeTab": "workspace" }"#;
         fs::write(store.ui_state_path(), legacy_ui_json).unwrap();
-        assert!(!store.load_ui_state().sidebar_collapsed);
+        let legacy_ui = store.load_ui_state();
+        assert!(!legacy_ui.sidebar_collapsed);
+        assert!((legacy_ui.git_split_ratio - DEFAULT_GIT_SPLIT_RATIO).abs() < 1e-6);
 
         let ui = UiState {
             sidebar_collapsed: true,
+            git_split_ratio: 0.52,
             ..Default::default()
         };
         store.save_ui_state(&ui).unwrap();
-        assert!(store.load_ui_state().sidebar_collapsed);
+        let loaded_ui = store.load_ui_state();
+        assert!(loaded_ui.sidebar_collapsed);
+        assert!((loaded_ui.git_split_ratio - 0.52).abs() < 1e-6);
+
+        // Out-of-range split ratio clamps cleanly on save/load
+        let extreme_ui = UiState {
+            git_split_ratio: 9.5,
+            ..Default::default()
+        };
+        store.save_ui_state(&extreme_ui).unwrap();
+        assert!((store.load_ui_state().git_split_ratio - 0.78).abs() < 1e-6);
     }
 }
