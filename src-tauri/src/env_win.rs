@@ -782,6 +782,8 @@ pub fn resolve_command(
 
     // macOS/Linux Node installs often expose pnpm/yarn only through Corepack
     // (`corepack pnpm ...`), so fall back to the corepack launcher when the shim is absent.
+    // Similarly, Maven may only exist inside `~/.m2/wrapper/dists` or a JetBrains IDE bundle
+    // (IntelliJ IDEA / OpenIDEA) even though no standalone `mvn` is on PATH.
     let mut effective_args: Vec<String> = args.to_vec();
     let resolved = match resolve_executable_path_unix(trimmed, cwd, env) {
         Ok(p) => p,
@@ -793,6 +795,11 @@ pub fn resolve_command(
                         corepack
                     }
                     Err(_) => return Err(err),
+                }
+            } else if trimmed == "mvn" {
+                match find_bundled_maven_unix(env) {
+                    Some(mvn) => mvn,
+                    None => return Err(err),
                 }
             } else {
                 return Err(err);
@@ -877,6 +884,156 @@ fn resolve_executable_path_unix(program: &str, cwd: &Path, env: &WinEnvMap) -> R
         "找不到可执行文件 `{}`（请检查工具是否已安装，或将其所在目录加入项目 extraPaths / 全局 PATH）",
         program
     ))
+}
+
+#[cfg(unix)]
+fn maven_dir_version_key(path: &Path) -> (u32, u32, u32) {
+    for comp in path.components().rev() {
+        let name = comp.as_os_str().to_string_lossy();
+        let rest = name
+            .strip_prefix("apache-maven-")
+            .or_else(|| name.strip_prefix("maven-"));
+        if let Some(rest) = rest {
+            let mut nums = rest.split('.').filter_map(|p| p.parse::<u32>().ok());
+            return (
+                nums.next().unwrap_or(0),
+                nums.next().unwrap_or(0),
+                nums.next().unwrap_or(0),
+            );
+        }
+    }
+    (0, 0, 0)
+}
+
+/// Locate a usable `mvn` when no standalone Maven is on PATH:
+/// 1. Maven Wrapper distributions cached under `~/.m2/wrapper/dists/apache-maven-*/*/bin/mvn`
+/// 2. JetBrains IDE bundled Maven (IntelliJ IDEA / OpenIDEA)
+/// 3. SDKMAN / asdf / Homebrew / manual apache-maven folders
+#[cfg(unix)]
+fn find_bundled_maven_unix(env: &WinEnvMap) -> Option<PathBuf> {
+    let home = env
+        .get("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+
+    // 1. Maven Wrapper distributions (prefer the highest Maven version)
+    if let Some(ref h) = home {
+        let dists = h.join(".m2").join("wrapper").join("dists");
+        let mut wrapper_candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dists) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let dist_dir = entry.path();
+                if !dist_dir.is_dir() {
+                    continue;
+                }
+                if let Ok(hashes) = std::fs::read_dir(&dist_dir) {
+                    for hash in hashes.filter_map(|e| e.ok()) {
+                        let mvn = hash.path().join("bin").join("mvn");
+                        if is_executable_file(&mvn) {
+                            wrapper_candidates.push(mvn);
+                        }
+                    }
+                }
+            }
+        }
+        wrapper_candidates.sort_by(|a, b| maven_dir_version_key(b).cmp(&maven_dir_version_key(a)));
+        if let Some(found) = wrapper_candidates.into_iter().next() {
+            return Some(found);
+        }
+    }
+
+    // 2. JetBrains IDE bundled Maven
+    let mut app_dirs = vec![PathBuf::from("/Applications")];
+    if let Some(ref h) = home {
+        app_dirs.push(h.join("Applications"));
+    }
+    let mut ide_candidates: Vec<PathBuf> = Vec::new();
+    for dir in &app_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let app = entry.path();
+            if !app
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("app"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            for rel in [
+                "Contents/plugins/maven-plugin/lib/maven3/bin/mvn",
+                "Contents/plugins/maven/lib/maven3/bin/mvn",
+            ] {
+                let cand = app.join(rel);
+                if is_executable_file(&cand) {
+                    ide_candidates.push(cand);
+                    break;
+                }
+            }
+        }
+    }
+    if !ide_candidates.is_empty() {
+        ide_candidates.sort_by_key(|p| {
+            let s = p.to_string_lossy();
+            if s.contains("IntelliJ IDEA") {
+                0
+            } else if s.contains("OpenIDEA") {
+                1
+            } else {
+                2
+            }
+        });
+        return ide_candidates.into_iter().next();
+    }
+
+    // 3. SDKMAN / asdf / Homebrew / manual apache-maven folders
+    let mut direct: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/opt/maven/bin/mvn"),
+        PathBuf::from("/usr/local/opt/maven/bin/mvn"),
+    ];
+    if let Some(ref h) = home {
+        direct.push(h.join(".sdkman/candidates/maven/current/bin/mvn"));
+        for base in [
+            h.join(".asdf/installs/maven"),
+            h.clone(),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if base.ends_with(".asdf/installs/maven") {
+                    let mvn = p.join("bin").join("mvn");
+                    if is_executable_file(&mvn) {
+                        direct.push(mvn);
+                    }
+                } else if name.starts_with("apache-maven-") {
+                    let mvn = p.join("bin").join("mvn");
+                    if is_executable_file(&mvn) {
+                        direct.push(mvn);
+                    }
+                }
+            }
+        }
+    }
+    for base in [PathBuf::from("/usr/local"), PathBuf::from("/opt")] {
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("apache-maven-") {
+                let mvn = entry.path().join("bin").join("mvn");
+                if is_executable_file(&mvn) {
+                    direct.push(mvn);
+                }
+            }
+        }
+    }
+    direct.into_iter().find(|p| is_executable_file(p))
 }
 
 #[cfg(windows)]
@@ -2786,6 +2943,43 @@ mod tests {
 
         // Non-manager commands still fail with a clear error instead of using corepack
         assert!(resolve_command("definitely-missing-bin", &[], dir.path(), &env).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_command_unix_falls_back_to_bundled_maven() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let make_mvn = |dist: &str, hash: &str| -> PathBuf {
+            let bin = home
+                .join(".m2")
+                .join("wrapper")
+                .join("dists")
+                .join(dist)
+                .join(hash)
+                .join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let mvn = bin.join("mvn");
+            std::fs::write(&mvn, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mvn
+        };
+        let old = make_mvn("apache-maven-3.9.16", "aaaa1111");
+        let newest = make_mvn("apache-maven-3.10.0", "bbbb2222");
+
+        let mut env = WinEnvMap::new();
+        env.insert("PATH".into(), String::new());
+        env.insert("HOME".into(), home.to_string_lossy().to_string());
+
+        let resolved = resolve_command("mvn", &["-v".into()], dir.path(), &env)
+            .expect("mvn should resolve from maven wrapper dists");
+        assert_eq!(resolved.application, newest);
+        assert_eq!(resolved.args, vec!["-v"]);
+        assert_ne!(resolved.application, old);
+        assert_eq!(maven_dir_version_key(&newest), (3, 10, 0));
+        assert_eq!(maven_dir_version_key(&old), (3, 9, 16));
     }
 
     #[cfg(windows)]
