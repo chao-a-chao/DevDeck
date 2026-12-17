@@ -25,7 +25,6 @@ class AppStore {
     settings: {
       theme: DEFAULT_THEME_ID,
       defaultEditor: "code",
-      openEditorAsAdmin: true,
       minimizeToTray: true,
       releaseWebviewOnTray: true,
       maxLogLines: 3000,
@@ -46,6 +45,7 @@ class AppStore {
     consoleSubTab: "logs",
     gitViewMode: "tree",
     gitAllBranches: true,
+    gitSplitRatio: 0.38,
     terminalShell: DEFAULT_TERMINAL_SHELL,
     sidebarCollapsed: false,
   };
@@ -103,6 +103,11 @@ class AppStore {
             : "logs",
         gitViewMode: snapshot.uiState.gitViewMode === "flat" ? "flat" : "tree",
         gitAllBranches: snapshot.uiState.gitAllBranches !== false,
+        gitSplitRatio:
+          typeof snapshot.uiState.gitSplitRatio === "number" &&
+          Number.isFinite(snapshot.uiState.gitSplitRatio)
+            ? Math.min(0.78, Math.max(0.15, snapshot.uiState.gitSplitRatio))
+            : 0.38,
         terminalShell: snapshot.uiState.terminalShell || DEFAULT_TERMINAL_SHELL,
         sidebarCollapsed: Boolean(snapshot.uiState.sidebarCollapsed),
       };
@@ -206,6 +211,13 @@ class AppStore {
   setGitAllBranches(allBranches: boolean): void {
     if (this.uiState.gitAllBranches === allBranches) return;
     this.uiState.gitAllBranches = allBranches;
+    this.scheduleUiStateSave();
+  }
+
+  setGitSplitRatio(ratio: number): void {
+    const clamped = Math.round(Math.min(0.78, Math.max(0.15, ratio)) * 10000) / 10000;
+    if (Math.abs(this.uiState.gitSplitRatio - clamped) < 0.0005) return;
+    this.uiState.gitSplitRatio = clamped;
     this.scheduleUiStateSave();
   }
 

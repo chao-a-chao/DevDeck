@@ -297,8 +297,3 @@ pub fn spawn_detached_no_window(
     Ok(())
 }
 
-/// macOS has no UAC; "elevated" launches simply run as the current user (detached).
-pub fn spawn_elevated_detached(resolved: &ResolvedCommand, cwd: &Path) -> Result<(), String> {
-    let env = crate::env_win::build_fresh_project_env(&[], &Default::default(), false);
-    spawn_detached_no_window(resolved, cwd, &env)
-}

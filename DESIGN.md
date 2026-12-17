@@ -237,7 +237,6 @@ sequenceDiagram
   "settings": {
     "theme": "mist-blue",
     "defaultEditor": "code",
-    "openEditorAsAdmin": true,
     "minimizeToTray": true,
     "releaseWebviewOnTray": true,
     "maxLogLines": 3000,

@@ -30,7 +30,12 @@ export function applyPlatformToDocument(): void {
   root.dataset.platform = PLATFORM_OS;
   if (!IS_MACOS) return;
 
-  const swap = (raw: string) => raw.replace(/Ctrl\+/g, "⌘");
+  // Order matters: combined modifiers first (Ctrl+Shift+Enter -> ⇧⌘Enter).
+  const swap = (raw: string) =>
+    raw
+      .replace(/Ctrl\+Shift\+/g, "⇧⌘")
+      .replace(/Ctrl\+Alt\+/g, "⌥⌘")
+      .replace(/Ctrl\+/g, "⌘");
 
   document.querySelectorAll<HTMLElement>("[title]").forEach((el) => {
     const t = el.getAttribute("title");
