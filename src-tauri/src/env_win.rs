@@ -751,10 +751,30 @@ pub fn resolve_command(
     if trimmed.is_empty() {
         return Err("启动命令不能为空".into());
     }
-    let resolved = resolve_executable_path_unix(trimmed, cwd, env)?;
-    let mut argv = Vec::with_capacity(args.len() + 1);
+
+    // macOS/Linux Node installs often expose pnpm/yarn only through Corepack
+    // (`corepack pnpm ...`), so fall back to the corepack launcher when the shim is absent.
+    let mut effective_args: Vec<String> = args.to_vec();
+    let resolved = match resolve_executable_path_unix(trimmed, cwd, env) {
+        Ok(p) => p,
+        Err(err) => {
+            if matches!(trimmed, "pnpm" | "yarn") {
+                match resolve_executable_path_unix("corepack", cwd, env) {
+                    Ok(corepack) => {
+                        effective_args.insert(0, trimmed.to_string());
+                        corepack
+                    }
+                    Err(_) => return Err(err),
+                }
+            } else {
+                return Err(err);
+            }
+        }
+    };
+
+    let mut argv = Vec::with_capacity(effective_args.len() + 1);
     argv.push(resolved.to_string_lossy().to_string());
-    argv.extend(args.iter().cloned());
+    argv.extend(effective_args.iter().cloned());
     let command_line = argv
         .iter()
         .map(|a| {
@@ -766,14 +786,14 @@ pub fn resolve_command(
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let parameters = args.join(" ");
+    let parameters = effective_args.join(" ");
     Ok(ResolvedCommand {
         application: resolved.clone(),
         command_line,
         parameters,
         is_batch: false,
         resolved_path: resolved,
-        args: args.to_vec(),
+        args: effective_args,
     })
 }
 
@@ -2293,6 +2313,35 @@ mod tests {
             .unwrap_err();
         assert!(missing_err.contains("全局设置"));
         assert!(missing_err.contains("NoSuchIde"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_command_unix_falls_back_to_corepack_for_pnpm_and_yarn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let corepack = bin_dir.join("corepack");
+        std::fs::write(&corepack, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&corepack, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = WinEnvMap::new();
+        env.insert("PATH".into(), bin_dir.to_string_lossy().to_string());
+
+        let resolved = resolve_command("pnpm", &["run".into(), "dev".into()], dir.path(), &env)
+            .expect("pnpm should resolve through corepack");
+        assert_eq!(resolved.application, corepack);
+        assert_eq!(resolved.args, vec!["pnpm", "run", "dev"]);
+
+        let yarn = resolve_command("yarn", &["install".into()], dir.path(), &env)
+            .expect("yarn should resolve through corepack");
+        assert_eq!(yarn.application, corepack);
+        assert_eq!(yarn.args, vec!["yarn", "install"]);
+
+        // Non-manager commands still fail with a clear error instead of using corepack
+        assert!(resolve_command("definitely-missing-bin", &[], dir.path(), &env).is_err());
     }
 
     #[cfg(windows)]
