@@ -4,6 +4,21 @@
 
 ---
 
+## [v1.2.0] - 2026-12-17
+
+### 新增（Added）
+- **macOS（Apple Silicon / arm64）原生支持**：新增完整 macOS 平台实现，基于 POSIX 进程组（`setsid` + 信号优雅退出）与匿名管道替代 Win32 Job Object，使用 `openpty` 本机 PTY、`libproc` / `lsof` 端口与进程探测、登录 shell 环境捕获；窗口采用原生红绿灯 + Overlay 标题栏、标准 macOS 菜单与 Dock 重开行为，快捷键与界面文案自动适配 `⌘` / `⇧⌘` / `⌥⌘`。
+- **项目级 Java 版本选择**：项目编辑弹窗新增「Java 版本（JAVA_HOME）」下拉框，自动探测本机 JDK（`/usr/libexec/java_home`、JavaVirtualMachines、Homebrew、SDKMAN、jenv、asdf、Gradle 及 Windows 各厂商目录）并解析版本、厂商与架构；选择后自动写入项目环境变量 `JAVA_HOME` 并在启动时把 `$JAVA_HOME/bin` 前置到 PATH；扫描 Maven / Gradle 项目时解析 `pom.xml` / `build.gradle` 声明的主版本并自动匹配同主版本 JDK。
+- **自动化构建与发布流水线**：新增 CI 工作流（Windows + macOS 矩阵执行类型检查、前端构建、产物引擎测试与 Rust 测试）；重构 Release 工作流，Windows 与 macOS 分别构建后由统一发布任务汇总双平台安装包、校验和与合并版 Release Notes。
+
+### 修复（Fixed）
+- **macOS 启动项目工具链回退**：`pnpm` / `yarn` 不在 PATH 时回退 `corepack pnpm/yarn`；无 wrapper 的 Maven 项目在 `mvn` 缺失时自动回退 `~/.m2/wrapper/dists` 缓存发行版、IntelliJ IDEA / OpenIDEA 内置 Maven 或 SDKMAN / asdf / Homebrew 目录。
+- **macOS 打开 IDE 自动探测回退**：默认编辑器不可用时自动回退到本机已探测 IDE 并持久化，新增 OpenIDEA 探测。
+- **macOS 打包与产物归档**：新增 `tauri.macos.conf.json`（ad-hoc 签名、`icon.icns`、最低 macOS 11.0），由构建脚本调用 `hdiutil create -srcfolder` 生成 DMG，产物引擎与发布清单支持 `devdeck` / `.dmg` / `SHA256SUMS-macos-arm64.txt`。
+- 合并上游交互式 Git 工作台、可拖拽分栏、Apple HIG 莫兰迪主题与非提权 IDE 启动等更新，并同步移除已废弃的提权启动路径。
+
+---
+
 ## [v1.1.0] - 2026-12-09
 
 ### 新增（Added）

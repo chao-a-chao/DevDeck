@@ -12,6 +12,7 @@ function parseArgs(argv) {
     printVersion: false,
     outPath: null,
     includeChecksums: true,
+    platform: "auto",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -21,6 +22,11 @@ function parseArgs(argv) {
       opts.printVersion = true;
     } else if (arg === "--out") {
       opts.outPath = argv[++i] ?? "";
+    } else if (arg === "--platform") {
+      opts.platform = (argv[++i] ?? "").toLowerCase();
+      if (!["auto", "windows", "macos", "all"].includes(opts.platform)) {
+        throw new Error(`--platform 仅支持 auto|windows|macos|all，收到: ${opts.platform}`);
+      }
     } else if (arg === "--no-checksums") {
       opts.includeChecksums = false;
     } else {
@@ -112,43 +118,53 @@ function extractChangelogSection(version) {
   return body;
 }
 
-function buildReleaseNotes(version, includeChecksums) {
+function buildChecksumSection(platform, version, heading) {
+  const isMac = platform === "macos";
+  const sumsFile = isMac ? "SHA256SUMS-macos-arm64.txt" : "SHA256SUMS.txt";
+  let sumsPath = path.join(ROOT, "releases", sumsFile);
+  if (isMac && !fs.existsSync(sumsPath)) {
+    sumsPath = path.join(ROOT, "releases", "SHA256SUMS.txt");
+  }
+  if (!fs.existsSync(sumsPath)) return null;
+  const sums = fs.readFileSync(sumsPath, "utf8").trim();
+  if (!sums) return null;
+  const assetLines = isMac
+    ? [
+        `- \`DevDeck_${version}_aarch64.dmg\`：macOS（Apple Silicon / arm64）DMG 安装包`,
+        "- `devdeck`：macOS 免安装命令行可执行文件（首次运行需在「系统设置 → 隐私与安全性」放行）",
+        "- `SHA256SUMS-macos-arm64.txt` / `release-manifest-macos-arm64.json`：macOS 构建校验和与发布清单",
+      ]
+    : [
+        `- \`DevDeck_${version}_x64-setup.exe\`：Windows 10/11 x64 NSIS 安装包`,
+        "- `devdeck.exe`：免安装绿色便携可执行文件",
+        "- `SHA256SUMS.txt` / `release-manifest.json`：构建校验和与发布清单",
+      ];
+  return [heading, "", ...assetLines, "", "```text", sums, "```"].join("\n");
+}
+
+function buildReleaseNotes(version, includeChecksums, platformMode = "auto") {
   const changelogBody = extractChangelogSection(version);
   const sections = [changelogBody];
 
   if (includeChecksums) {
-    const isMac = process.platform === "darwin";
-    const sumsFile = isMac ? "SHA256SUMS-macos-arm64.txt" : "SHA256SUMS.txt";
-    let sumsPath = path.join(ROOT, "releases", sumsFile);
-    if (!fs.existsSync(sumsPath)) {
-      sumsPath = path.join(ROOT, "releases", "SHA256SUMS.txt");
-    }
-    if (fs.existsSync(sumsPath)) {
-      const sums = fs.readFileSync(sumsPath, "utf8").trim();
-      if (sums) {
-        const assetLines = isMac
-          ? [
-              `- \`DevDeck_${version}_aarch64.dmg\`：macOS（Apple Silicon / arm64）DMG 安装包`,
-              "- `devdeck`：macOS 免安装命令行可执行文件（首次运行需在「系统设置 → 隐私与安全性」放行）",
-              "- `SHA256SUMS-macos-arm64.txt` / `release-manifest-macos-arm64.json`：macOS 构建校验和与发布清单",
-            ]
-          : [
-              `- \`DevDeck_${version}_x64-setup.exe\`：Windows 10/11 x64 NSIS 安装包`,
-              "- `devdeck.exe`：免安装绿色便携可执行文件",
-              "- `SHA256SUMS.txt` / `release-manifest.json`：构建校验和与发布清单",
-            ];
-        sections.push(
-          [
-            "### 交付产物与 SHA-256 校验",
-            "",
-            ...assetLines,
-            "",
-            "```text",
-            sums,
-            "```",
-          ].join("\n")
-        );
-      }
+    if (platformMode === "all") {
+      const winSection = buildChecksumSection(
+        "windows",
+        version,
+        "### 交付产物与 SHA-256 校验（Windows x64）"
+      );
+      if (winSection) sections.push(winSection);
+      const macSection = buildChecksumSection(
+        "macos",
+        version,
+        "### 交付产物与 SHA-256 校验（macOS Apple Silicon）"
+      );
+      if (macSection) sections.push(macSection);
+    } else {
+      const resolved =
+        platformMode === "auto" ? (process.platform === "darwin" ? "macos" : "windows") : platformMode;
+      const section = buildChecksumSection(resolved, version, "### 交付产物与 SHA-256 校验");
+      if (section) sections.push(section);
     }
   }
 
@@ -164,7 +180,7 @@ function main() {
     return;
   }
 
-  const notes = buildReleaseNotes(version, opts.includeChecksums);
+  const notes = buildReleaseNotes(version, opts.includeChecksums, opts.platform);
   if (opts.outPath) {
     const target = path.resolve(ROOT, opts.outPath);
     fs.mkdirSync(path.dirname(target), { recursive: true });

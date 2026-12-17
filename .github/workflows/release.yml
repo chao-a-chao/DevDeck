@@ -18,8 +18,8 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  release-windows:
-    name: Build & Publish Windows Release
+  build-windows:
+    name: Build Windows Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -83,9 +83,6 @@ jobs:
       - name: Build & archive Windows deliverables
         run: npm run tauri:build -- --keep-release-cache --skip-guard
 
-      - name: Generate Release Notes from CHANGELOG
-        run: node scripts/release-notes.mjs --out release-notes.md
-
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -97,23 +94,8 @@ jobs:
             releases/release-manifest.json
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: DevDeck ${{ github.ref_name }}
-          body_path: release-notes.md
-          draft: false
-          prerelease: false
-          files: |
-            releases/DevDeck_${{ steps.meta.outputs.version }}_x64-setup.exe
-            releases/devdeck.exe
-            releases/SHA256SUMS.txt
-            releases/release-manifest.json
-
-  release-macos:
-    name: Build & Publish macOS (Apple Silicon) Release
+  build-macos:
+    name: Build macOS (Apple Silicon) Release
     runs-on: macos-14
     steps:
       - name: Checkout repository
@@ -173,9 +155,6 @@ jobs:
       - name: Build & archive macOS deliverables
         run: npm run tauri:build -- --keep-release-cache --skip-guard
 
-      - name: Generate Release Notes from CHANGELOG
-        run: node scripts/release-notes.mjs --out release-notes.md
-
       - name: Stage macOS checksum and manifest copies
         run: |
           cp releases/SHA256SUMS.txt releases/SHA256SUMS-macos-arm64.txt
@@ -192,8 +171,48 @@ jobs:
             releases/release-manifest-macos-arm64.json
           if-no-files-found: error
 
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build-windows
+      - build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify manifest and tag versions
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          ver="$(node scripts/release-notes.mjs --print-version --verify-tag "$REF_NAME" | tr -d '[:space:]')"
+          if [ -z "$ver" ]; then exit 1; fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "[Release] Verified version: v$ver"
+
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: devdeck-v${{ steps.meta.outputs.version }}-windows-x64
+          path: releases
+
+      - name: Download macOS build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: devdeck-v${{ steps.meta.outputs.version }}-macos-arm64
+          path: releases
+
+      - name: Generate Release Notes from CHANGELOG
+        run: node scripts/release-notes.mjs --platform all --out release-notes.md
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -202,6 +221,10 @@ jobs:
           draft: false
           prerelease: false
           files: |
+            releases/DevDeck_${{ steps.meta.outputs.version }}_x64-setup.exe
+            releases/devdeck.exe
+            releases/SHA256SUMS.txt
+            releases/release-manifest.json
             releases/DevDeck_${{ steps.meta.outputs.version }}_aarch64.dmg
             releases/devdeck
             releases/SHA256SUMS-macos-arm64.txt
