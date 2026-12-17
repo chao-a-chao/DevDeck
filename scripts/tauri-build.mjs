@@ -72,12 +72,25 @@ function createMacDmg(rootDir) {
   fs.mkdirSync(dmgDir, { recursive: true });
   const dmgPath = path.join(dmgDir, `${productName}_${version}_${arch}.dmg`);
 
+  // Stage the .app together with an /Applications symlink so the mounted DMG shows the
+  // standard drag-to-install layout instead of a lone app icon (users would otherwise run
+  // the app straight from the read-only volume, where it never lands in /Applications).
+  const stagingDir = path.join(tauriDir, "target", "release", "bundle", "dmg-staging");
+  fs.rmSync(stagingDir, { recursive: true, force: true });
+  fs.mkdirSync(stagingDir, { recursive: true });
+  fs.cpSync(appPath, path.join(stagingDir, `${productName}.app`), {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+  fs.symlinkSync("/Applications", path.join(stagingDir, "Applications"));
+
   console.log(`[DevDeck Build] 生成 DMG: ${dmgPath}`);
   const res = spawnSync(
     "hdiutil",
-    ["create", "-volname", productName, "-srcfolder", appPath, "-ov", "-format", "UDZO", dmgPath],
+    ["create", "-volname", productName, "-srcfolder", stagingDir, "-ov", "-format", "UDZO", dmgPath],
     { stdio: "inherit" }
   );
+  fs.rmSync(stagingDir, { recursive: true, force: true });
   if (res.error) throw res.error;
   if (res.status !== 0) {
     throw new Error(`hdiutil create 失败 (exit=${res.status})`);
