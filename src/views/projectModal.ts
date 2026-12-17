@@ -2,6 +2,7 @@ import {
   api,
   type AppSettings,
   type DetectedIde,
+  type DetectedJdk,
   type GitBranchInfo,
   type GitStashEntry,
   type ProjectConfig,
@@ -257,6 +258,181 @@ export class ModalManager {
       .map(([k, v]) => `${k}=${v}`)
       .join("\n");
 
+    // ---- Java 版本选择（自动探测本机 JDK，选中后写入项目环境变量 JAVA_HOME） ----
+    const jdkSelect = createEl("select", {
+      className: "select input-mono",
+      attrs: { "aria-label": "Java 版本 (JAVA_HOME)" },
+    });
+    const jdkRefreshBtn = createEl("button", {
+      className: "btn btn-ghost",
+      text: "重新探测",
+      attrs: { type: "button", title: "重新扫描本机已安装的 JDK" },
+    });
+    const jdkHint = createEl("div", { className: "field-hint" });
+    let detectedJdks: DetectedJdk[] = [];
+    let suggestedJavaMajor: number | null = null;
+
+    const parseEnvText = (raw: string): Record<string, string> => {
+      const map: Record<string, string> = {};
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq > 0) map[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+      }
+      return map;
+    };
+
+    const readJavaHomeFromEnv = (): string =>
+      parseEnvText(envTextarea.value).JAVA_HOME?.trim() ?? "";
+
+    const setEnvEntry = (key: string, value: string | null): void => {
+      const out: string[] = [];
+      let replaced = false;
+      for (const rawLine of envTextarea.value.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const eq = line.indexOf("=");
+        const k = eq > 0 && !line.startsWith("#") ? line.slice(0, eq).trim() : null;
+        if (k === key) {
+          if (value !== null && !replaced) {
+            out.push(`${key}=${value}`);
+            replaced = true;
+          }
+          continue;
+        }
+        out.push(rawLine);
+      }
+      if (value !== null && !replaced) {
+        while (out.length > 0 && out[out.length - 1].trim() === "") out.pop();
+        out.push(`${key}=${value}`);
+      }
+      envTextarea.value = out.join("\n");
+    };
+
+    const syncJdkHint = (): void => {
+      const current = readJavaHomeFromEnv();
+      if (!current) {
+        const suggestion = suggestedJavaMajor
+          ? `（项目声明 Java ${suggestedJavaMajor}，可从上方下拉选择对应 JDK）`
+          : "";
+        jdkHint.textContent =
+          detectedJdks.length > 0
+            ? `使用系统默认 JDK（不覆盖 JAVA_HOME）${suggestion}；选中后启动时会把 $JAVA_HOME/bin 前置到 PATH。`
+            : `未探测到本机 JDK，可在下方「环境变量覆盖」手动填写 JAVA_HOME=/path/to/jdk${suggestion}。`;
+        return;
+      }
+      const matched = detectedJdks.find((j) => j.home === current);
+      if (matched) {
+        const arch = matched.arch ? ` · ${matched.arch}` : "";
+        const mismatch =
+          suggestedJavaMajor && matched.major !== suggestedJavaMajor
+            ? ` · 注意：项目声明 Java ${suggestedJavaMajor}`
+            : "";
+        jdkHint.textContent = `启动时使用 JAVA_HOME=${current}（Java ${matched.version} · ${matched.vendor}${arch}${mismatch}）`;
+      } else {
+        jdkHint.textContent = `使用自定义 JAVA_HOME=${current}`;
+      }
+    };
+
+    const renderJdkOptions = (preferredValue?: string): void => {
+      const envJavaHome = readJavaHomeFromEnv();
+      const selected = preferredValue !== undefined ? preferredValue : envJavaHome;
+      jdkSelect.replaceChildren();
+      const defaultOpt = createEl("option", {
+        text: "系统默认（不覆盖 JAVA_HOME）",
+        attrs: { value: "" },
+      });
+      jdkSelect.appendChild(defaultOpt);
+      for (const jdk of detectedJdks) {
+        const arch = jdk.arch ? ` · ${jdk.arch}` : "";
+        const sourceTag = jdk.source === "env" ? "（当前环境默认）" : "";
+        const opt = createEl("option", {
+          text: `Java ${jdk.version} · ${jdk.vendor}${arch}${sourceTag}`,
+          attrs: { value: jdk.home, title: jdk.home },
+        });
+        jdkSelect.appendChild(opt);
+      }
+      if (selected && !detectedJdks.some((j) => j.home === selected)) {
+        jdkSelect.appendChild(
+          createEl("option", {
+            text: `自定义: ${selected}`,
+            attrs: { value: selected, title: selected },
+          })
+        );
+      }
+      jdkSelect.value = selected;
+      if (jdkSelect.value !== selected) jdkSelect.value = "";
+      syncJdkHint();
+    };
+
+    const applySuggestedJdkIfNeeded = (): void => {
+      const current = readJavaHomeFromEnv();
+      if (!current && suggestedJavaMajor) {
+        const match = detectedJdks.find((j) => j.major === suggestedJavaMajor);
+        if (match) {
+          setEnvEntry("JAVA_HOME", match.home);
+          renderJdkOptions(match.home);
+          return;
+        }
+      }
+      renderJdkOptions(current);
+    };
+
+    const loadJdks = async (showFeedback: boolean): Promise<void> => {
+      jdkRefreshBtn.disabled = true;
+      try {
+        detectedJdks = await api.detectInstalledJdks();
+        applySuggestedJdkIfNeeded();
+        if (showFeedback) {
+          showToast({
+            kind: detectedJdks.length > 0 ? "success" : "warn",
+            title:
+              detectedJdks.length > 0
+                ? `已探测到 ${detectedJdks.length} 个本机 JDK`
+                : "未探测到本机 JDK",
+            message:
+              detectedJdks.length > 0
+                ? "可在「Java 版本」下拉中切换"
+                : "可手动在环境变量覆盖中填写 JAVA_HOME",
+          });
+        }
+      } catch (err) {
+        renderJdkOptions();
+        if (showFeedback) {
+          showToast({ kind: "error", title: "探测本机 JDK 失败", message: String(err) });
+        }
+      } finally {
+        jdkRefreshBtn.disabled = false;
+      }
+    };
+
+    jdkSelect.addEventListener("change", () => {
+      const value = jdkSelect.value;
+      setEnvEntry("JAVA_HOME", value ? value : null);
+      syncJdkHint();
+    });
+
+    envTextarea.addEventListener("input", () => {
+      renderJdkOptions();
+    });
+
+    jdkRefreshBtn.addEventListener("click", () => {
+      void loadJdks(true);
+    });
+
+    const jdkField = createEl("div", { className: "field" });
+    jdkField.appendChild(
+      createEl("label", {
+        className: "field-label",
+        text: "Java 版本（Spring / Java 项目按需选择，写入项目 JAVA_HOME）",
+      })
+    );
+    const jdkRow = createEl("div", { className: "input-with-btn" });
+    jdkRow.append(jdkSelect, jdkRefreshBtn);
+    jdkField.append(jdkRow, jdkHint);
+    renderJdkOptions();
+    void loadJdks(false);
+
     const autoOpenCheck = createEl("input", { attrs: { type: "checkbox" } });
     autoOpenCheck.checked = initial.autoOpenBrowser;
 
@@ -273,6 +449,9 @@ export class ModalManager {
 
       const mgr = scanned.detectedManager ? ` · 包管理/运行时: ${scanned.detectedManager}` : "";
       scanInfo.textContent = `已识别项目类型: ${scanned.projectType}${mgr}`;
+
+      suggestedJavaMajor = scanned.suggestedJavaMajor ?? null;
+      applySuggestedJdkIfNeeded();
 
       scriptChipsWrap.replaceChildren();
       if (scanned.availableScripts.length > 0) {
@@ -371,9 +550,9 @@ export class ModalManager {
         list.appendChild(item);
       }
       grpField.appendChild(list);
-      body.append(cwdField, row1, row2, row3, row4, wrapField("环境变量覆盖 (KEY=VALUE)", envTextarea), autoOpenRow, grpField);
+      body.append(cwdField, row1, row2, row3, row4, jdkField, wrapField("环境变量覆盖 (KEY=VALUE)", envTextarea), autoOpenRow, grpField);
     } else {
-      body.append(cwdField, row1, row2, row3, row4, wrapField("环境变量覆盖 (KEY=VALUE)", envTextarea), autoOpenRow);
+      body.append(cwdField, row1, row2, row3, row4, jdkField, wrapField("环境变量覆盖 (KEY=VALUE)", envTextarea), autoOpenRow);
     }
 
     // Footer

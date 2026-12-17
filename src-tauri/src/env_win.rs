@@ -232,10 +232,14 @@ pub fn build_merged_env(
 
     // Apply project-level overrides (non-PATH first so Path expansion can reference them too)
     let mut project_path_override: Option<String> = None;
+    let mut project_java_home: Option<String> = None;
     for (k, v) in project_env {
         if k.eq_ignore_ascii_case("Path") {
             project_path_override = Some(v.clone());
         } else {
+            if k.eq_ignore_ascii_case("JAVA_HOME") && !v.trim().is_empty() {
+                project_java_home = Some(v.clone());
+            }
             env.insert(k.clone(), v.clone());
             if v.contains('%') {
                 expand_keys.push(k.clone());
@@ -276,6 +280,16 @@ pub fn build_merged_env(
             }
         }
     };
+
+    // Project-selected JDK (JAVA_HOME) wins over global PATH so `java` / `mvnw` resolve to it.
+    if project_java_home.is_some() {
+        if let Some(jh) = env.get("JAVA_HOME").map(|s| s.to_string()) {
+            let trimmed = jh.trim().trim_end_matches(['\\', '/']);
+            if !trimmed.is_empty() {
+                push_path_list(&format!("{}\\bin", trimmed), true);
+            }
+        }
+    }
 
     for p in extra_paths {
         push_path_list(p, true);
@@ -370,10 +384,14 @@ fn build_merged_env_unix(
     }
 
     let mut project_path_override: Option<String> = None;
+    let mut project_java_home: Option<String> = None;
     for (k, v) in project_env {
         if k.eq_ignore_ascii_case("PATH") {
             project_path_override = Some(v.clone());
         } else {
+            if k.eq_ignore_ascii_case("JAVA_HOME") && !v.trim().is_empty() {
+                project_java_home = Some(v.clone());
+            }
             env.insert(k.clone(), v.clone());
             if v.contains('$') || v.contains('%') {
                 expand_keys.push(k.clone());
@@ -406,6 +424,16 @@ fn build_merged_env_unix(
             }
         }
     };
+
+    // Project-selected JDK (JAVA_HOME) wins over global PATH so `java` / `mvnw` resolve to it.
+    if project_java_home.is_some() {
+        if let Some(jh) = env.get("JAVA_HOME").map(|s| s.to_string()) {
+            let trimmed = jh.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                push_path_list(&format!("{}/bin", trimmed));
+            }
+        }
+    }
 
     for p in extra_paths {
         push_path_list(p);
@@ -921,6 +949,422 @@ pub struct DetectedIde {
     pub name: String,
     pub path: String,
     pub source: String,
+}
+
+/// A locally installed JDK discovered for per-project Java version selection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedJdk {
+    pub version: String,
+    pub major: u32,
+    pub vendor: String,
+    pub arch: String,
+    pub home: String,
+    pub source: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct JdkReleaseMeta {
+    version: Option<String>,
+    vendor: Option<String>,
+    arch: Option<String>,
+}
+
+fn parse_jdk_release_file(home: &Path) -> JdkReleaseMeta {
+    let mut meta = JdkReleaseMeta::default();
+    let Ok(raw) = std::fs::read_to_string(home.join("release")) else {
+        return meta;
+    };
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "JAVA_VERSION" => meta.version = Some(value.to_string()),
+            "IMPLEMENTOR" => meta.vendor = Some(value.to_string()),
+            "OS_ARCH" => meta.arch = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    meta
+}
+
+pub fn jdk_major_from_version(version: &str) -> u32 {
+    let v = version.trim();
+    let rest = v.strip_prefix("1.").unwrap_or(v);
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn normalize_jdk_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" | "arm_64" => "arm64".into(),
+        "x86_64" | "amd64" | "x64" => "x64".into(),
+        "x86" | "i386" | "i686" => "x86".into(),
+        "" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Build a `DetectedJdk` from a candidate JAVA_HOME directory, validating `bin/java(.exe)` exists.
+fn build_detected_jdk(
+    home: &Path,
+    source: &str,
+    hint_version: Option<&str>,
+    hint_vendor: Option<&str>,
+    hint_arch: Option<&str>,
+) -> Option<DetectedJdk> {
+    let java_bin = if cfg!(windows) {
+        home.join("bin").join("java.exe")
+    } else {
+        home.join("bin").join("java")
+    };
+    if !java_bin.is_file() {
+        return None;
+    }
+    let meta = parse_jdk_release_file(home);
+    let version = meta
+        .version
+        .or_else(|| hint_version.map(|s| s.to_string()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    let vendor = meta
+        .vendor
+        .or_else(|| hint_vendor.map(|s| s.to_string()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Unknown".into());
+    let arch_raw = meta
+        .arch
+        .or_else(|| hint_arch.map(|s| s.to_string()))
+        .unwrap_or_default();
+    let major = jdk_major_from_version(&version);
+    Some(DetectedJdk {
+        version,
+        major,
+        vendor,
+        arch: normalize_jdk_arch(&arch_raw),
+        home: home.to_string_lossy().to_string(),
+        source: source.to_string(),
+    })
+}
+
+/// Parse one line of `/usr/libexec/java_home -V` output, e.g.
+/// `    21.0.12.1 (arm64) "Microsoft" - "OpenJDK 21.0.12.1" /Users/x/Library/Java/JavaVirtualMachines/ms-21/Contents/Home`
+#[cfg(any(target_os = "macos", test))]
+fn parse_java_home_list_line(line: &str) -> Option<(String, String, String, String)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                if !in_quote && !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    if tokens.len() < 3 {
+        return None;
+    }
+    let version = tokens[0].clone();
+    let mut arch = String::new();
+    let mut idx = 1;
+    if let Some(t) = tokens.get(idx) {
+        if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+            arch = t[1..t.len() - 1].to_string();
+            idx += 1;
+        }
+    }
+    let home = tokens
+        .iter()
+        .rev()
+        .find(|t| t.starts_with('/'))
+        .cloned()?;
+    let vendor = tokens
+        .get(idx)
+        .filter(|t| *t != "-" && !t.starts_with('/'))
+        .cloned()
+        .unwrap_or_default();
+    Some((version, arch, vendor, home))
+}
+
+fn jdk_java_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "java.exe"
+    } else {
+        "java"
+    }
+}
+
+fn collect_jdk_homes_in_dir(base: &Path, source: &'static str, out: &mut Vec<(PathBuf, &'static str)>) {
+    let java_bin = jdk_java_binary_name();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let mac_home = path.join("Contents").join("Home");
+        if mac_home.join("bin").join(java_bin).is_file() {
+            out.push((mac_home, source));
+        } else if path.join("bin").join(java_bin).is_file() {
+            out.push((path, source));
+        }
+    }
+}
+
+fn collect_jdk_homes_recursive(
+    base: &Path,
+    depth: u8,
+    source: &'static str,
+    out: &mut Vec<(PathBuf, &'static str)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let java_bin = jdk_java_binary_name();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let mac_home = path.join("Contents").join("Home");
+        if mac_home.join("bin").join(java_bin).is_file() {
+            out.push((mac_home, source));
+        } else if path.join("bin").join(java_bin).is_file() {
+            out.push((path, source));
+        } else if depth > 1 {
+            collect_jdk_homes_recursive(&path, depth - 1, source, out);
+        }
+    }
+}
+
+/// Probe locally installed JDKs on macOS/Linux: `/usr/libexec/java_home -V`, standard
+/// `JavaVirtualMachines` folders, Homebrew openjdk, SDKMAN, jenv, asdf, Gradle and `JAVA_HOME`.
+#[cfg(unix)]
+pub fn detect_installed_jdks() -> Vec<DetectedJdk> {
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let mut found: Vec<DetectedJdk> = Vec::new();
+    let mut seen_homes: HashSet<String> = HashSet::new();
+
+    let mut push_candidate = |candidate: PathBuf,
+                              source: &str,
+                              hint_version: Option<&str>,
+                              hint_vendor: Option<&str>,
+                              hint_arch: Option<&str>| {
+        let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let Some(jdk) =
+            build_detected_jdk(&canonical, source, hint_version, hint_vendor, hint_arch)
+        else {
+            return;
+        };
+        if seen_homes.insert(jdk.home.clone()) {
+            found.push(jdk);
+        }
+    };
+
+    // 1. macOS `/usr/libexec/java_home -V` (authoritative registry, prints to stderr)
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = std::process::Command::new("/usr/libexec/java_home")
+        .arg("-V")
+        .output()
+    {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stderr.lines().chain(stdout.lines()) {
+            if let Some((version, arch, vendor, home)) = parse_java_home_list_line(line) {
+                push_candidate(
+                    PathBuf::from(home),
+                    "java_home",
+                    Some(&version),
+                    if vendor.is_empty() { None } else { Some(&vendor) },
+                    if arch.is_empty() { None } else { Some(&arch) },
+                );
+            }
+        }
+    }
+
+    // 2. Standard JVM directories and common version managers
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(ref h) = home_dir {
+        collect_jdk_homes_in_dir(
+            &h.join("Library").join("Java").join("JavaVirtualMachines"),
+            "java_vm",
+            &mut candidates,
+        );
+        collect_jdk_homes_in_dir(&h.join(".sdkman").join("candidates").join("java"), "sdkman", &mut candidates);
+        collect_jdk_homes_in_dir(&h.join(".jenv").join("versions"), "jenv", &mut candidates);
+        collect_jdk_homes_in_dir(&h.join(".asdf").join("installs").join("java"), "asdf", &mut candidates);
+        collect_jdk_homes_recursive(&h.join(".gradle").join("jdks"), 2, "gradle", &mut candidates);
+    }
+    collect_jdk_homes_in_dir(
+        &PathBuf::from("/Library").join("Java").join("JavaVirtualMachines"),
+        "system_java_vm",
+        &mut candidates,
+    );
+
+    // Homebrew openjdk formulae (/opt/homebrew on Apple Silicon, /usr/local on Intel)
+    for brew_opt in [
+        PathBuf::from("/opt/homebrew/opt"),
+        PathBuf::from("/usr/local/opt"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&brew_opt) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.to_ascii_lowercase().starts_with("openjdk") {
+                continue;
+            }
+            let root = entry.path();
+            let bundle_home = root
+                .join("libexec")
+                .join("openjdk.jdk")
+                .join("Contents")
+                .join("Home");
+            if bundle_home.join("bin").join("java").is_file() {
+                candidates.push((bundle_home, "homebrew"));
+            } else if root.join("bin").join("java").is_file() {
+                candidates.push((root, "homebrew"));
+            }
+        }
+    }
+
+    for (home, source) in candidates {
+        push_candidate(home, source, None, None, None);
+    }
+
+    // 3. Login-shell JAVA_HOME (covers custom install locations)
+    let login_env = build_fresh_project_env(&[], &Default::default(), false);
+    if let Some(jh) = login_env.get("JAVA_HOME") {
+        let trimmed = jh.trim();
+        if !trimmed.is_empty() {
+            push_candidate(PathBuf::from(trimmed), "env", None, None, None);
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.major
+            .cmp(&a.major)
+            .then_with(|| b.version.cmp(&a.version))
+            .then_with(|| a.vendor.cmp(&b.vendor))
+            .then_with(|| a.home.cmp(&b.home))
+    });
+    found
+}
+
+/// Probe locally installed JDKs on Windows: `JAVA_HOME`, common vendor install roots,
+/// IntelliJ `~/.jdks`, SDKMAN, Gradle toolchains and PATH `java.exe`.
+#[cfg(windows)]
+pub fn detect_installed_jdks() -> Vec<DetectedJdk> {
+    let env = build_fresh_project_env(&[], &Default::default(), false);
+    let mut found: Vec<DetectedJdk> = Vec::new();
+    let mut seen_homes: HashSet<String> = HashSet::new();
+
+    let mut push_candidate = |candidate: PathBuf, source: &str| {
+        let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let Some(jdk) = build_detected_jdk(&canonical, source, None, None, None) else {
+            return;
+        };
+        if seen_homes.insert(jdk.home.to_ascii_lowercase()) {
+            found.push(jdk);
+        }
+    };
+
+    if let Some(jh) = env.get("JAVA_HOME") {
+        let trimmed = jh.trim();
+        if !trimmed.is_empty() {
+            push_candidate(PathBuf::from(trimmed), "env");
+        }
+    }
+
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    let scan_direct = |base: PathBuf, source: &'static str, out: &mut Vec<(PathBuf, &'static str)>| {
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.is_dir() && path.join("bin").join("java.exe").is_file() {
+                out.push((path, source));
+            }
+        }
+    };
+
+    if let Some(pf) = env.get("ProgramFiles").map(PathBuf::from) {
+        for (rel, source) in [
+            ("Java", "program_files"),
+            ("Eclipse Adoptium", "program_files"),
+            ("Eclipse Foundation", "program_files"),
+            ("AdoptOpenJDK", "program_files"),
+            ("Zulu", "program_files"),
+            ("Amazon Corretto", "program_files"),
+            ("BellSoft", "program_files"),
+            ("Microsoft", "program_files"),
+            ("JetBrains", "program_files"),
+        ] {
+            scan_direct(pf.join(rel), source, &mut candidates);
+        }
+    }
+    if let Some(pf86) = env.get("ProgramFiles(x86)").map(PathBuf::from) {
+        scan_direct(pf86.join("Java"), "program_files_x86", &mut candidates);
+    }
+    if let Some(local) = env.get("LOCALAPPDATA").map(PathBuf::from) {
+        scan_direct(
+            local.join("Programs").join("Eclipse Adoptium"),
+            "local_app_data",
+            &mut candidates,
+        );
+        scan_direct(local.join("Programs").join("Microsoft"), "local_app_data", &mut candidates);
+    }
+    if let Some(profile) = env.get("USERPROFILE").map(PathBuf::from) {
+        scan_direct(profile.join(".jdks"), "idea_jdks", &mut candidates);
+        collect_jdk_homes_in_dir(
+            &profile.join(".sdkman").join("candidates").join("java"),
+            "sdkman",
+            &mut candidates,
+        );
+        collect_jdk_homes_recursive(&profile.join(".gradle").join("jdks"), 2, "gradle", &mut candidates);
+    }
+
+    for (home, source) in candidates {
+        push_candidate(home, source);
+    }
+
+    found.sort_by(|a, b| {
+        b.major
+            .cmp(&a.major)
+            .then_with(|| b.version.cmp(&a.version))
+            .then_with(|| a.vendor.cmp(&b.vendor))
+            .then_with(|| a.home.cmp(&b.home))
+    });
+    found
 }
 
 fn split_cli_tokens(input: &str) -> Vec<String> {
@@ -2396,5 +2840,119 @@ mod tests {
         env.insert("electron_run_as_node".into(), "1".into());
         assert_eq!(env.remove("ELECTRON_RUN_AS_NODE").as_deref(), Some("1"));
         assert!(env.get("ELECTRON_RUN_AS_NODE").is_none());
+    }
+
+    #[test]
+    fn test_jdk_major_and_release_parsing() {
+        assert_eq!(jdk_major_from_version("21.0.12.1"), 21);
+        assert_eq!(jdk_major_from_version("1.8.0_512"), 8);
+        assert_eq!(jdk_major_from_version("17"), 17);
+        assert_eq!(jdk_major_from_version("junk"), 0);
+        assert_eq!(normalize_jdk_arch("aarch64"), "arm64");
+        assert_eq!(normalize_jdk_arch("x86_64"), "x64");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("release"),
+            "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"21.0.12.1\"\nOS_ARCH=\"aarch64\"\n",
+        )
+        .unwrap();
+        let meta = parse_jdk_release_file(dir.path());
+        assert_eq!(meta.version.as_deref(), Some("21.0.12.1"));
+        assert_eq!(meta.vendor.as_deref(), Some("Microsoft"));
+        assert_eq!(meta.arch.as_deref(), Some("aarch64"));
+    }
+
+    #[test]
+    fn test_parse_java_home_list_line() {
+        let line = r#"    21.0.12.1 (arm64) "Microsoft" - "OpenJDK 21.0.12.1" /Users/ch/Library/Java/JavaVirtualMachines/ms-21.0.12.1/Contents/Home"#;
+        let parsed = parse_java_home_list_line(line).unwrap();
+        assert_eq!(parsed.0, "21.0.12.1");
+        assert_eq!(parsed.1, "arm64");
+        assert_eq!(parsed.2, "Microsoft");
+        assert_eq!(
+            parsed.3,
+            "/Users/ch/Library/Java/JavaVirtualMachines/ms-21.0.12.1/Contents/Home"
+        );
+        assert!(parse_java_home_list_line("Matching Java Virtual Machines (3):").is_none());
+        assert!(parse_java_home_list_line("/usr/libexec/java_home -V").is_none());
+    }
+
+    #[test]
+    fn test_build_detected_jdk_validates_java_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("jdk");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let missing = build_detected_jdk(&home, "test", None, None, None);
+        assert!(missing.is_none());
+
+        std::fs::write(home.join("bin").join(jdk_java_binary_name()), b"stub").unwrap();
+        std::fs::write(
+            home.join("release"),
+            "JAVA_VERSION=\"17.0.9\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nOS_ARCH=\"x86_64\"\n",
+        )
+        .unwrap();
+        let jdk = build_detected_jdk(&home, "test", None, None, None).unwrap();
+        assert_eq!(jdk.version, "17.0.9");
+        assert_eq!(jdk.major, 17);
+        assert_eq!(jdk.vendor, "Eclipse Adoptium");
+        assert_eq!(jdk.arch, "x64");
+        assert_eq!(jdk.source, "test");
+
+        // Falls back to hints when release file is absent
+        let home2 = dir.path().join("jdk2");
+        std::fs::create_dir_all(home2.join("bin")).unwrap();
+        std::fs::write(home2.join("bin").join(jdk_java_binary_name()), b"stub").unwrap();
+        let hinted = build_detected_jdk(&home2, "java_home", Some("1.8.0_512"), Some("Azul"), Some("arm64")).unwrap();
+        assert_eq!(hinted.version, "1.8.0_512");
+        assert_eq!(hinted.major, 8);
+        assert_eq!(hinted.vendor, "Azul");
+        assert_eq!(hinted.arch, "arm64");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_project_java_home_prepends_bin_to_path() {
+        let mut base = WinEnvMap::new();
+        base.insert("PATH".into(), "/usr/bin:/bin".into());
+        let snapshot = RegistryEnvSnapshot {
+            hklm: vec![RegistryEnvEntry {
+                name: "PATH".into(),
+                value: "/usr/local/bin:/usr/bin".into(),
+                is_expand_sz: false,
+            }],
+            hkcu: vec![],
+        };
+        let mut proj_env = BTreeMap::new();
+        proj_env.insert(
+            "JAVA_HOME".into(),
+            "/Library/Java/JavaVirtualMachines/ms-21/Contents/Home".into(),
+        );
+        let merged = build_merged_env_unix(base, &snapshot, &["/opt/extra/bin".into()], &proj_env, false);
+        let parts: Vec<&str> = merged.get("PATH").unwrap().split(':').collect();
+        assert_eq!(parts[0], "/Library/Java/JavaVirtualMachines/ms-21/Contents/Home/bin");
+        assert_eq!(parts[1], "/opt/extra/bin");
+        assert_eq!(parts[2], "/usr/local/bin");
+        assert_eq!(merged.get("JAVA_HOME"), Some("/Library/Java/JavaVirtualMachines/ms-21/Contents/Home"));
+
+        // Without a project JAVA_HOME override, PATH stays untouched
+        let merged_plain = build_merged_env_unix(WinEnvMap::new(), &snapshot, &[], &BTreeMap::new(), false);
+        assert_eq!(merged_plain.get("PATH").unwrap().split(':').next(), Some("/usr/local/bin"));
+    }
+
+    #[test]
+    fn test_detect_installed_jdks_entries_are_valid_and_sorted() {
+        let jdks = detect_installed_jdks();
+        for jdk in &jdks {
+            assert!(!jdk.home.is_empty());
+            assert!(!jdk.version.is_empty());
+            assert!(!jdk.vendor.is_empty());
+            assert!(jdk.major > 0 || jdk.version == "unknown");
+            println!(
+                "jdk: major={} version={} vendor={} arch={} source={} home={}",
+                jdk.major, jdk.version, jdk.vendor, jdk.arch, jdk.source, jdk.home
+            );
+        }
+        assert!(jdks.windows(2).all(|w| w[0].major >= w[1].major));
     }
 }

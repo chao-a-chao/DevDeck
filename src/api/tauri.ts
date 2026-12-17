@@ -156,6 +156,7 @@ export interface ScannedProject {
   stopCommand: StopCommand | null;
   expectedPort: number | null;
   availableScripts: ScriptOption[];
+  suggestedJavaMajor: number | null;
 }
 
 export type StartResult =
@@ -214,6 +215,15 @@ export interface ToastNoticeEvent {
 export interface DetectedIde {
   name: string;
   path: string;
+  source: string;
+}
+
+export interface DetectedJdk {
+  version: string;
+  major: number;
+  vendor: string;
+  arch: string;
+  home: string;
   source: string;
 }
 
@@ -440,6 +450,8 @@ export const api = {
     invoke<void>("open_in_editor", { projectId }),
 
   detectInstalledIdes: () => invoke<DetectedIde[]>("detect_installed_ides"),
+
+  detectInstalledJdks: () => invoke<DetectedJdk[]>("detect_installed_jdks"),
 
   openInExplorer: (projectId: string) =>
     invoke<void>("open_in_explorer", { projectId }),

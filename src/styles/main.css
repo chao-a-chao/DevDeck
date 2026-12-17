@@ -4514,6 +4514,11 @@ body.git-resizing * {
   gap: 6px;
 }
 
+.input-with-btn > .select {
+  flex: 1;
+  min-width: 0;
+}
+
 .script-chips {
   display: flex;
   flex-wrap: wrap;

@@ -26,6 +26,10 @@ pub struct ScannedProject {
     pub stop_command: Option<StopCommand>,
     pub expected_port: Option<u16>,
     pub available_scripts: Vec<ScriptOption>,
+    /// Java major version declared by Maven/Gradle project files (e.g. 21), used to
+    /// pre-select a matching local JDK when the project has no JAVA_HOME override yet.
+    #[serde(default)]
+    pub suggested_java_major: Option<u32>,
 }
 
 const MAX_MONOREPO_UPWARD_DEPTH: usize = 4;
@@ -127,6 +131,7 @@ pub fn scan_project_dir(path: &Path) -> Result<ScannedProject, String> {
         stop_command: None,
         expected_port: None,
         available_scripts: Vec::new(),
+        suggested_java_major: None,
     })
 }
 
@@ -305,6 +310,7 @@ fn scan_node_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProje
         stop_command: None,
         expected_port,
         available_scripts,
+        suggested_java_major: None,
     }
 }
 
@@ -402,6 +408,7 @@ fn scan_rust_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProje
         stop_command: None,
         expected_port: None,
         available_scripts,
+        suggested_java_major: None,
     }
 }
 
@@ -466,6 +473,7 @@ fn scan_go_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProject
         stop_command: None,
         expected_port: None,
         available_scripts,
+        suggested_java_major: None,
     }
 }
 
@@ -524,6 +532,56 @@ fn find_runnable_jars(dir: &Path) -> Vec<String> {
         .collect();
     jars.sort_by_key(|name| name.to_ascii_lowercase());
     jars
+}
+
+/// Infer the Java major version declared by Maven (`pom.xml`) or Gradle build files.
+fn detect_java_major_in_dir(dir: &Path) -> Option<u32> {
+    if let Ok(raw) = fs::read_to_string(dir.join("pom.xml")) {
+        let patterns = [
+            r"<java\.version>\s*([0-9]+(?:\.[0-9_]+)*)\s*</java\.version>",
+            r"<maven\.compiler\.(?:source|target|release)>\s*([0-9]+(?:\.[0-9_]+)*)\s*</maven\.compiler\.(?:source|target|release)>",
+            r"<release>\s*([0-9]+)\s*</release>",
+            r"<source>\s*([0-9]+)\s*</source>",
+        ];
+        for pattern in patterns {
+            if let Ok(re) = Regex::new(pattern) {
+                if let Some(caps) = re.captures(&raw) {
+                    if let Some(m) = caps.get(1) {
+                        let major = crate::env_win::jdk_major_from_version(m.as_str());
+                        if major > 0 {
+                            return Some(major);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for file in ["build.gradle", "build.gradle.kts"] {
+        let Ok(raw) = fs::read_to_string(dir.join(file)) else {
+            continue;
+        };
+        let patterns = [
+            r"JavaLanguageVersion\.of\(\s*([0-9]+)\s*\)",
+            r"jvmToolchain\(\s*([0-9]+)\s*\)",
+            r"JavaVersion\.VERSION_(?:1_)?([0-9]+)",
+            r#"sourceCompatibility\s*=\s*['"]?(?:1\.)?([0-9]+)"#,
+            r#"targetCompatibility\s*=\s*['"]?(?:1\.)?([0-9]+)"#,
+        ];
+        for pattern in patterns {
+            if let Ok(re) = Regex::new(pattern) {
+                if let Some(caps) = re.captures(&raw) {
+                    if let Some(m) = caps.get(1) {
+                        if let Ok(major) = m.as_str().parse::<u32>() {
+                            if major > 0 {
+                                return Some(major);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn scan_maven_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProject {
@@ -596,6 +654,7 @@ fn scan_maven_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProj
         stop_command: None,
         expected_port: if is_spring { Some(8080) } else { None },
         available_scripts,
+        suggested_java_major: detect_java_major_in_dir(dir),
     }
 }
 
@@ -691,6 +750,7 @@ fn scan_gradle_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedPro
         stop_command: None,
         expected_port: if is_spring { Some(8080) } else { None },
         available_scripts,
+        suggested_java_major: detect_java_major_in_dir(dir),
     }
 }
 
@@ -735,6 +795,7 @@ fn scan_java_jar_project(
         stop_command: None,
         expected_port,
         available_scripts,
+        suggested_java_major: None,
     }
 }
 
@@ -854,6 +915,7 @@ fn scan_python_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedPro
         stop_command: None,
         expected_port,
         available_scripts,
+        suggested_java_major: None,
     }
 }
 
@@ -895,6 +957,7 @@ fn scan_docker_compose(cwd: &str, fallback_name: &str) -> ScannedProject {
             args: vec!["compose".into(), "up".into()],
             preview: "docker compose up".into(),
         }],
+        suggested_java_major: None,
     }
 }
 
@@ -1128,5 +1191,31 @@ mod tests {
         fs::write(jdir.path().join("config").join("application.yml"), "").unwrap();
         let j_spring = scan_project_dir(jdir.path()).unwrap();
         assert_eq!(j_spring.expected_port, Some(8080));
+    }
+
+    #[test]
+    fn test_detect_suggested_java_major_from_pom_and_gradle() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("pom.xml"),
+            "<project><properties><java.version>21</java.version></properties></project>",
+        )
+        .unwrap();
+        assert_eq!(detect_java_major_in_dir(dir.path()), Some(21));
+        let m = scan_maven_project(dir.path(), "p", "demo");
+        assert_eq!(m.suggested_java_major, Some(21));
+
+        fs::remove_file(dir.path().join("pom.xml")).unwrap();
+        fs::write(
+            dir.path().join("build.gradle.kts"),
+            "java { toolchain { languageVersion.set(JavaLanguageVersion.of(17)) } }",
+        )
+        .unwrap();
+        assert_eq!(detect_java_major_in_dir(dir.path()), Some(17));
+        let g = scan_gradle_project(dir.path(), "p", "demo");
+        assert_eq!(g.suggested_java_major, Some(17));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(detect_java_major_in_dir(empty.path()), None);
     }
 }

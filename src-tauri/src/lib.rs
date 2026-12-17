@@ -10,7 +10,7 @@ pub mod terminal;
 pub mod tray;
 
 use crate::config::{ConfigStore, UiState, WindowGeometry, WorkspaceConfig};
-use crate::env_win::DetectedIde;
+use crate::env_win::{DetectedIde, DetectedJdk};
 use crate::git::{
     GitActionResult, GitBranchInfo, GitCommitFilesResult, GitDiffResult, GitSnapshot,
     GitStashEntry, GitSummary, GitUndoCommitResult,
@@ -264,6 +264,13 @@ async fn detect_installed_ides() -> Result<Vec<DetectedIde>, String> {
     tokio::task::spawn_blocking(crate::env_win::detect_installed_ides)
         .await
         .map_err(|e| format!("探测本机 IDE 任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn detect_installed_jdks() -> Result<Vec<DetectedJdk>, String> {
+    tokio::task::spawn_blocking(crate::env_win::detect_installed_jdks)
+        .await
+        .map_err(|e| format!("探测本机 JDK 任务异常: {}", e))
 }
 
 #[tauri::command]
@@ -906,6 +913,7 @@ pub fn run() {
             kill_process_safe,
             open_in_editor,
             detect_installed_ides,
+            detect_installed_jdks,
             open_in_explorer,
             get_project_git_summary,
             get_project_git_snapshot,
