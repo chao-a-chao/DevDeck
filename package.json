@@ -1,6 +1,6 @@
 {
   "name": "devdeck",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Lightweight full-stack local development workbench for Windows & macOS",
