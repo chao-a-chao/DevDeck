@@ -17,6 +17,10 @@ import {
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const IS_WIN = process.platform === "win32";
+const BIN_NAME = IS_WIN ? "devdeck.exe" : "devdeck";
+const INSTALLER_SUBDIR = IS_WIN ? "nsis" : "dmg";
+const INSTALLER_NAME = IS_WIN ? "DevDeck_1.0.0_x64-setup.exe" : "DevDeck_1.0.0_aarch64.dmg";
 
 function makeTempWorkspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "devdeck-artifacts-test-"));
@@ -401,8 +405,8 @@ test("7. Release output places latest directly in releases/ without subfolders a
     writeSizedFile(oldFlatExe, 4096, Date.now() - 5 * DAY_MS, "4");
 
     // Create synthetic release deliverables + heavy intermediate build/ cache
-    const exePath = path.join(releaseDir, "devdeck.exe");
-    const setupPath = path.join(releaseDir, "bundle", "nsis", "DevDeck_1.0.0_x64-setup.exe");
+    const exePath = path.join(releaseDir, BIN_NAME);
+    const setupPath = path.join(releaseDir, "bundle", INSTALLER_SUBDIR, INSTALLER_NAME);
     const heavyCache = path.join(releaseDir, "build", "windows", "abcd", "out", "libwindows.rlib");
     writeSizedFile(exePath, 64 * 1024, Date.now(), "E");
     writeSizedFile(setupPath, 128 * 1024, Date.now(), "S");
@@ -424,13 +428,13 @@ test("7. Release output places latest directly in releases/ without subfolders a
     assert.strictEqual(res.latestDir, null, "must not create a latest/ subfolder");
     assert.strictEqual(fs.existsSync(releaseDir), false, "target/release must be deeply purged");
 
-    assert.ok(fs.existsSync(path.join(releasesDir, "devdeck.exe")));
-    assert.ok(fs.existsSync(path.join(releasesDir, "DevDeck_1.0.0_x64-setup.exe")));
+    assert.ok(fs.existsSync(path.join(releasesDir, BIN_NAME)));
+    assert.ok(fs.existsSync(path.join(releasesDir, INSTALLER_NAME)));
     assert.ok(fs.existsSync(path.join(releasesDir, "SHA256SUMS.txt")));
     assert.ok(fs.existsSync(path.join(releasesDir, "release-manifest.json")));
-    assert.strictEqual(sha256File(path.join(releasesDir, "devdeck.exe")), expectedExeHash);
+    assert.strictEqual(sha256File(path.join(releasesDir, BIN_NAME)), expectedExeHash);
     assert.strictEqual(
-      sha256File(path.join(releasesDir, "DevDeck_1.0.0_x64-setup.exe")),
+      sha256File(path.join(releasesDir, INSTALLER_NAME)),
       expectedSetupHash
     );
 
@@ -443,7 +447,7 @@ test("7. Release output places latest directly in releases/ without subfolders a
     );
     assert.deepStrictEqual(
       entries.map((e) => e.name).sort(),
-      ["DevDeck_1.0.0_x64-setup.exe", "SHA256SUMS.txt", "devdeck.exe", "release-manifest.json"]
+      [INSTALLER_NAME, "SHA256SUMS.txt", BIN_NAME, "release-manifest.json"].sort()
     );
     assert.strictEqual(fs.existsSync(oldSub1), false, "legacy version dir must be removed");
     assert.strictEqual(fs.existsSync(oldLatest), false, "legacy latest dir must be removed");
@@ -458,11 +462,11 @@ test("8. Missing installer aborts release purge and leaves target/release and pr
   const root = makeTempWorkspace();
   try {
     const releaseDir = path.join(root, "src-tauri", "target", "release");
-    const prevReleaseExe = path.join(root, "releases", "devdeck.exe");
+    const prevReleaseExe = path.join(root, "releases", BIN_NAME);
     writeSizedFile(prevReleaseExe, 16 * 1024, Date.now(), "P");
     const prevHash = sha256File(prevReleaseExe);
-    writeSizedFile(path.join(releaseDir, "devdeck.exe"), 32 * 1024);
-    // Intentionally omit bundle/nsis/*.exe
+    writeSizedFile(path.join(releaseDir, BIN_NAME), 32 * 1024);
+    // Intentionally omit the bundle installer
 
     const cfg = loadConfig({ rootDir: root });
     assert.throws(
@@ -474,7 +478,7 @@ test("8. Missing installer aborts release purge and leaves target/release and pr
       /未在.*找到安装包成品/
     );
     assert.strictEqual(
-      fs.existsSync(path.join(releaseDir, "devdeck.exe")),
+      fs.existsSync(path.join(releaseDir, BIN_NAME)),
       true,
       "target/release must NOT be touched when deliverable verification fails"
     );

@@ -1,5 +1,7 @@
-use crate::env_win::{build_fresh_project_env, resolve_command, ResolvedCommand, WinEnvMap};
-use crate::process::job_win::spawn_detached_no_window;
+use crate::env_win::{build_fresh_project_env, resolve_command, WinEnvMap};
+#[cfg(windows)]
+use crate::env_win::ResolvedCommand;
+use crate::process::spawn_detached_no_window;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -1093,7 +1095,8 @@ pub fn resolve_repo_file_path(
     Ok((ctx.repo_root, target))
 }
 
-/// Reveal a repository file in Windows Explorer (`/select,"<path>"`), falling back to nearest parent dir if deleted.
+/// Reveal a repository file in the system file manager, falling back to nearest parent dir if deleted.
+#[cfg(windows)]
 pub fn reveal_file_in_explorer(repo_root: &Path, target: &Path) -> Result<(), String> {
     let env = build_fresh_project_env(&[], &Default::default(), false);
     let explorer = resolve_command("explorer.exe", &[], repo_root, &env)?;
@@ -1108,6 +1111,7 @@ pub fn reveal_file_in_explorer(repo_root: &Path, target: &Path) -> Result<(), St
             parameters,
             is_batch: false,
             resolved_path: explorer.resolved_path,
+            args: vec!["/select,".to_string(), win_target],
         };
         spawn_detached_no_window(&resolved, repo_root, &env)
     } else {
@@ -1122,6 +1126,38 @@ pub fn reveal_file_in_explorer(repo_root: &Path, target: &Path) -> Result<(), St
         };
         let win_dir = fallback_dir.to_string_lossy().replace('/', "\\");
         let resolved = resolve_command("explorer.exe", &[win_dir], repo_root, &env)?;
+        spawn_detached_no_window(&resolved, repo_root, &env)
+    }
+}
+
+/// Reveal a repository file in macOS Finder (`open -R <file>`), falling back to the nearest
+/// existing parent directory when the file has been deleted.
+#[cfg(unix)]
+pub fn reveal_file_in_explorer(repo_root: &Path, target: &Path) -> Result<(), String> {
+    let env = build_fresh_project_env(&[], &Default::default(), false);
+    if target.exists() {
+        let resolved = resolve_command(
+            "open",
+            &["-R".to_string(), target.to_string_lossy().to_string()],
+            repo_root,
+            &env,
+        )?;
+        spawn_detached_no_window(&resolved, repo_root, &env)
+    } else {
+        let mut cur = target.parent();
+        let fallback_dir = loop {
+            match cur {
+                Some(p) if p.is_dir() => break p.to_path_buf(),
+                Some(p) => cur = p.parent(),
+                None => break repo_root.to_path_buf(),
+            }
+        };
+        let resolved = resolve_command(
+            "open",
+            &[fallback_dir.to_string_lossy().to_string()],
+            repo_root,
+            &env,
+        )?;
         spawn_detached_no_window(&resolved, repo_root, &env)
     }
 }

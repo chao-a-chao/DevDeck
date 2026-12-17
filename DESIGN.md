@@ -428,3 +428,39 @@ DevDeck/
    * 完成独立端口监控面板、Docker/WSL 宿主保护、内部受管项目联动保护与 `(pid, create_time)` 防复用查杀；
    * 打通「启动前 2ms 双栈预检 + WinNAT 保留端口诊断 → 冲突双路径操作条（强杀启动 / 忽略顺延）」与「端口偏移告警」；
    * 执行 `cargo tauri build` 输出 Release 安装包，实测验证连续开关窗口 50 次后的内存稳定性、冷启动耗时与托盘常驻内存。
+
+---
+
+## 10. macOS（Apple Silicon）平台适配
+
+macOS 版本通过 `#[cfg(windows)]` / `#[cfg(unix)]` 在模块边界分裂实现、统一导出同名 API，Windows 构建路径保持不变。
+
+### 10.1 平台能力映射
+
+| 能力 | Windows 实现 | macOS（`unix`）实现 |
+| --- | --- | --- |
+| 进程树原子管控 | `process/job_win.rs`：Win32 Job Object（`JOB_LIST`、`ACTIVE_PROCESS_ZERO`） | `process/job_unix.rs`：子进程 `setsid()` 自成会话 / 进程组，`pgid == root pid`；`kill(-pgid, ...)` 广播信号，`kill(-pgid, 0)` 轮询模拟活跃进程归零 |
+| 优雅停止 | `--internal-ctrl-c` 助手注入 `CTRL_C_EVENT` | 向进程组发送 `SIGINT`，超时后 `SIGKILL` |
+| 日志管道 | Overlapped 命名管道 + IOCP | 匿名管道 + 读线程 + `tokio::sync::mpsc`（`ProcessPipe` 保持与 `NamedPipeServer` 相同接口） |
+| 交互终端 | `terminal/conpty_win.rs`：ConPTY + UAC 提权宿主 | `terminal/pty_unix.rs`：`openpty` + `setsid`/`TIOCSCTTY`，`poll` 读线程；支持 `zsh`/`bash`/`fish`/`sh`，无提权门禁（`elevated_ready = true`） |
+| 端口扫描 | `GetExtendedTcpTable`（IPv4/IPv6） | `sys_macos.rs`：libproc `proc_listallpids` + `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`，失败回退 `lsof -nP -iTCP -sTCP:LISTEN -Fpcn` |
+| 进程元数据 / 防复用查杀 | `OpenProcess` + `GetProcessTimes` + `TerminateProcess` | `proc_pidinfo(PROC_PIDTBSDINFO)` 读取 `pbi_pgid` / `pbi_start_tvsec`；`SIGTERM` → 3s 轮询复核创建时间 → `SIGKILL` |
+| 环境变量刷新 | 读取注册表 `HKLM/HKCU` `REG_EXPAND_SZ` 并展开 `%VAR%` | 捕获登录 shell 环境 `$SHELL -ilc 'env -0'`（3.5s 超时、1.5s 缓存），支持 `$VAR` / `${VAR}`，PATH 以 `:` 合并 |
+| 可执行文件解析 | `which` + `PATHEXT` + `.cmd` 双层引号 | 检查可执行位（`mode & 0o111`），`which_in` + PATH 手工扫描；无权限提示 `chmod +x` |
+| IDE 探测 | 注册表卸载项 + 常见安装目录 + PATH | 扫描 `/Applications`、`~/Applications`、`/System/Applications`，优先 bundle 内 CLI（如 `Contents/Resources/app/bin/code`），`.app` 通过 `/usr/bin/open -a` 打开 |
+| 文件定位 / 打开目录 | `explorer.exe /select,`、`explorer.exe` | `open -R <file>`、`open <dir>` |
+| 开机自启 | `HKCU\...\Run` 注册表项 | `~/Library/LaunchAgents/com.devdeck.app.plist` + `launchctl bootstrap/bootout gui/<uid>`（`--minimized`） |
+| 配置目录 | `%APPDATA%\DevDeck` | `~/Library/Application Support/DevDeck`（支持 exe 旁或 `.app` 上级 `.portable` 便携模式） |
+| 窗口与标题栏 | 无边框 `decorations(false)` + 前端自绘窗口控制按钮 | 原生红绿灯：`decorations(true)` + `titleBarStyle: Overlay` + `hiddenTitle(true)`；前端按 `data-platform="macos"` 隐藏 `.window-controls` 并为头部预留红绿灯内边距；`RunEvent::Reopen` 负责 Dock 图标点击重建窗口；`Menu::default` 提供 `⌘C/⌘V` 等编辑快捷键 |
+| 快捷键与文案 | `Ctrl+X`、PowerShell、UAC 管理员终端 | 前端 `src/utils/platform.ts` 统一检测平台：`shortcut()` 生成 `⌘X`，`applyPlatformToDocument()` 标记 `data-platform` 并改写静态 `Ctrl+` 提示、终端默认 shell（`zsh`）与静态文案 |
+| 打包产物 | `tauri.conf.json`：NSIS `.exe` + 便携 exe | `tauri.macos.conf.json`（构建脚本在 darwin 下自动 `--config` 合并）：`app`、`icons/icon.icns`、`minimumSystemVersion: 11.0`、ad-hoc 签名（`signingIdentity: "-"`）；DMG 由 `scripts/tauri-build.mjs` 在构建后用 `hdiutil create -srcfolder` 生成（规避新版 macOS `hdiutil` 输出变化导致 Tauri 内置 `bundle_dmg.sh` 失败的问题） |
+
+### 10.2 平台信息 IPC
+
+新增 `get_platform_info` 命令，返回 `PlatformInfo { os, arch, isMacos, isWindows, defaultShell, pathSeparator }`，供前端与调试面板按平台分支。
+
+### 10.3 测试
+
+* 单元测试：`cargo test --lib` 在 macOS 上覆盖端口扫描（libproc 真实监听端口）、PTY 启停、编辑器路径解析（含 `.app`、无执行权限提示）、扫描器平台路径等。
+* 集成测试：`src-tauri/tests/job_integration_unix.rs`（`#![cfg(unix)]`）验证带空格路径的 shell 包装脚本、多层进程树（`sh -> node -> node`）进程组回收、libproc 端口探测与零僵尸残留；原 `job_integration.rs` 标记 `#![cfg(windows)]` 仅 Windows 运行。
+* 产物脚本：`scripts/lib/artifact-engine.mjs` 按平台识别主程序名（`devdeck` / `devdeck.exe`）与安装包目录（`dmg` / `nsis` / `msi` / `appimage` / `deb`），`npm run test:artifacts` 在 macOS 同样通过。

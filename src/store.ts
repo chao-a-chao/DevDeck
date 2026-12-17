@@ -9,6 +9,7 @@ import {
   type WorkspaceConfig,
   type WorkspaceSnapshot,
 } from "./api/tauri";
+import { DEFAULT_TERMINAL_SHELL } from "./utils/platform";
 import {
   applyThemeToDocument,
   DEFAULT_THEME_ID,
@@ -45,7 +46,7 @@ class AppStore {
     consoleSubTab: "logs",
     gitViewMode: "tree",
     gitAllBranches: true,
-    terminalShell: "powershell",
+    terminalShell: DEFAULT_TERMINAL_SHELL,
     sidebarCollapsed: false,
   };
 
@@ -102,7 +103,7 @@ class AppStore {
             : "logs",
         gitViewMode: snapshot.uiState.gitViewMode === "flat" ? "flat" : "tree",
         gitAllBranches: snapshot.uiState.gitAllBranches !== false,
-        terminalShell: snapshot.uiState.terminalShell || "powershell",
+        terminalShell: snapshot.uiState.terminalShell || DEFAULT_TERMINAL_SHELL,
         sidebarCollapsed: Boolean(snapshot.uiState.sidebarCollapsed),
       };
     }

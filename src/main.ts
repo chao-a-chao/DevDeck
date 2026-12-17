@@ -6,6 +6,7 @@ import {
 } from "./api/tauri";
 import { store } from "./store";
 import { byId, copyToClipboard, createEl, showToast } from "./utils/dom";
+import { applyPlatformToDocument, shortcut } from "./utils/platform";
 import { normalizeExternalUrl } from "./utils/url";
 import { GitView } from "./views/gitView";
 import { LogView } from "./views/logView";
@@ -21,6 +22,8 @@ function nextAnimationFrame(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
+  // Tag <html data-platform> and rewrite static Ctrl+X hints to ⌘X on macOS before first paint
+  applyPlatformToDocument();
   const appRoot = byId("app");
   const navTabs = byId("nav-tabs");
   const navWorkspaceTab = byId<HTMLButtonElement>("nav-tab-workspace");
@@ -76,7 +79,7 @@ async function bootstrap(): Promise<void> {
     const collapsed = store.uiState.sidebarCollapsed;
     document.documentElement.classList.toggle("is-sidebar-collapsed", collapsed);
     btnToggleSidebar.setAttribute("aria-expanded", String(!collapsed));
-    btnToggleSidebar.title = collapsed ? "展开侧边栏 (Ctrl+B)" : "折叠侧边栏 (Ctrl+B)";
+    btnToggleSidebar.title = collapsed ? `展开侧边栏 (${shortcut("B")})` : `折叠侧边栏 (${shortcut("B")})`;
   };
 
   btnToggleSidebar.addEventListener("click", () => {

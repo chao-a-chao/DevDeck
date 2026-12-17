@@ -1,3 +1,7 @@
+#![cfg(windows)]
+// Windows-only integration test: exercises Win32 Job Objects, named pipes and UAC-less `cmd.exe` wrappers.
+// POSIX equivalents live in `src-tauri/src/process/job_unix.rs` unit tests.
+
 use devdeck_lib::config::{ConfigStore, ProjectConfig, ProjectGroup, WorkspaceConfig};
 use devdeck_lib::process::{ProcessManager, ProjectStatus, StartResult};
 use std::collections::BTreeMap;

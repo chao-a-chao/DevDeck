@@ -234,7 +234,13 @@ fn default_git_view_mode() -> String {
 }
 
 fn default_terminal_shell() -> String {
-    "powershell".to_string()
+    if cfg!(target_os = "macos") {
+        "zsh".to_string()
+    } else if cfg!(target_os = "windows") {
+        "powershell".to_string()
+    } else {
+        "bash".to_string()
+    }
 }
 
 impl Default for UiState {
@@ -264,6 +270,7 @@ impl ConfigStore {
     /// Resolve storage directory:
     /// - If `.portable` exists alongside the executable, store directly next to the exe.
     /// - Otherwise store under `%APPDATA%\DevDeck`.
+    #[cfg(windows)]
     pub fn resolve_default() -> Self {
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
@@ -276,6 +283,46 @@ impl ConfigStore {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
+            .join("DevDeck");
+        Self::with_dir(base)
+    }
+
+    /// macOS/Linux storage directory resolution:
+    /// - `.portable` next to the executable OR next to the `.app` bundle enables portable mode.
+    /// - Otherwise `~/Library/Application Support/DevDeck` on macOS (XDG on other Unix).
+    #[cfg(unix)]
+    pub fn resolve_default() -> Self {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let mut candidates = vec![exe_dir.to_path_buf()];
+                // DevDeck.app/Contents/MacOS/devdeck -> DevDeck.app/.. (bundle's parent directory)
+                if let Some(bundle_parent) = exe_dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    candidates.push(bundle_parent.to_path_buf());
+                }
+                for dir in candidates {
+                    if dir.join(".portable").exists() {
+                        return Self::with_dir(dir);
+                    }
+                }
+            }
+        }
+
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(target_os = "macos")]
+        let base = home
+            .join("Library")
+            .join("Application Support")
+            .join("DevDeck");
+        #[cfg(not(target_os = "macos"))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
             .join("DevDeck");
         Self::with_dir(base)
     }
@@ -470,7 +517,82 @@ pub fn sync_auto_start_registry(enabled: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS login item: write/remove a per-user LaunchAgent plist (`~/Library/LaunchAgents`).
+/// The agent launches DevDeck with `--minimized` so it boots silently into the menu bar.
+#[cfg(target_os = "macos")]
+pub fn sync_auto_start_registry(enabled: bool) -> Result<(), String> {
+    use std::process::Command;
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "无法获取 HOME 目录".to_string())?;
+    let agents_dir = home.join("Library").join("LaunchAgents");
+    let plist_path = agents_dir.join("com.devdeck.app.plist");
+    let uid = unsafe { libc::getuid() };
+    let domain = format!("gui/{}", uid);
+
+    if !enabled {
+        if plist_path.exists() {
+            let _ = Command::new("launchctl")
+                .args(["bootout", &domain])
+                .arg(&plist_path)
+                .status();
+            let _ = fs::remove_file(&plist_path);
+        }
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("获取当前可执行文件路径失败: {}", e))?;
+    let exe_xml = exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.devdeck.app</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#,
+        exe_xml
+    );
+
+    fs::create_dir_all(&agents_dir).map_err(|e| format!("创建 LaunchAgents 目录失败: {}", e))?;
+    atomic_write(&plist_path, plist.as_bytes())?;
+
+    // Re-register the agent so changes take effect immediately (ignore errors if already loaded)
+    let _ = Command::new("launchctl")
+        .args(["bootout", &domain])
+        .arg(&plist_path)
+        .status();
+    let status = Command::new("launchctl")
+        .args(["bootstrap", &domain])
+        .arg(&plist_path)
+        .status()
+        .map_err(|e| format!("注册登录项失败: {}", e))?;
+    if !status.success() {
+        return Err("注册登录项失败：launchctl bootstrap 返回非零状态".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn sync_auto_start_registry(_enabled: bool) -> Result<(), String> {
     Ok(())
 }

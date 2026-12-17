@@ -67,6 +67,7 @@ pub struct ManagedProjectOwnership {
     pub project_name: String,
 }
 
+#[cfg(windows)]
 const DOCKER_WSL_HOSTS: &[&str] = &[
     "com.docker.backend.exe",
     "wslrelay.exe",
@@ -78,6 +79,19 @@ const DOCKER_WSL_HOSTS: &[&str] = &[
     "docker-proxy.exe",
 ];
 
+#[cfg(unix)]
+const DOCKER_WSL_HOSTS: &[&str] = &[
+    "com.docker.backend",
+    "com.docker.vpnkit",
+    "vpnkit",
+    "docker",
+    "dockerd",
+    "docker-proxy",
+    "qemu-system-aarch64",
+    "qemu-system-x86_64",
+];
+
+#[cfg(windows)]
 const SYSTEM_PROTECTED_PROCS: &[&str] = &[
     "system",
     "system idle process",
@@ -94,13 +108,35 @@ const SYSTEM_PROTECTED_PROCS: &[&str] = &[
     "dwm.exe",
 ];
 
+#[cfg(unix)]
+const SYSTEM_PROTECTED_PROCS: &[&str] = &[
+    "launchd",
+    "kernel_task",
+    "windowserver",
+    "loginwindow",
+    "syslogd",
+    "opendirectoryd",
+    "configd",
+    "powerd",
+    "mds",
+    "mds_stores",
+    "notifyd",
+    "diskarbitrationd",
+    "watchdogd",
+];
+
 pub fn is_docker_wsl_host(process_name: &str) -> bool {
     let lower = process_name.to_ascii_lowercase();
     DOCKER_WSL_HOSTS.iter().any(|&h| h == lower)
 }
 
 pub fn is_system_protected_process(pid: u32, process_name: &str) -> bool {
+    #[cfg(windows)]
     if pid == 0 || pid == 4 {
+        return true;
+    }
+    #[cfg(unix)]
+    if pid <= 1 {
         return true;
     }
     let lower = process_name.to_ascii_lowercase();
@@ -292,9 +328,21 @@ pub fn scan_raw_tcp_listeners() -> Vec<RawTcpListener> {
     out
 }
 
-#[cfg(not(windows))]
+/// macOS native TCP LISTEN scan via libproc (fast path), with `lsof` as a fallback.
+#[cfg(unix)]
 pub fn scan_raw_tcp_listeners() -> Vec<RawTcpListener> {
-    Vec::new()
+    let native = match crate::sys_macos::list_tcp_listeners() {
+        Some(list) => list,
+        None => crate::sys_macos::list_tcp_listeners_via_lsof(),
+    };
+    native
+        .into_iter()
+        .map(|s| RawTcpListener {
+            port: s.port,
+            addr: s.addr,
+            pid: s.pid,
+        })
+        .collect()
 }
 
 /// Query executable name, full path, and creation FILETIME using low-privilege `PROCESS_QUERY_LIMITED_INFORMATION`.
@@ -377,12 +425,34 @@ pub fn query_process_meta(pid: u32) -> ProcessMeta {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS process metadata via `proc_pidpath` + `proc_pidinfo(PROC_PIDTBSDINFO)`.
+#[cfg(unix)]
 pub fn query_process_meta(pid: u32) -> ProcessMeta {
+    if pid == 0 {
+        return ProcessMeta {
+            name: "kernel_task".into(),
+            path: String::new(),
+            create_time: 0,
+        };
+    }
+    let path = crate::sys_macos::process_path(pid);
+    let create_time = crate::sys_macos::process_start_time_us(pid);
+    let name = if !path.is_empty() {
+        std::path::Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    } else {
+        crate::sys_macos::bsd_info(pid)
+            .map(|i| i.comm)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("PID {}", pid))
+    };
     ProcessMeta {
-        name: format!("PID {}", pid),
-        path: String::new(),
-        create_time: 0,
+        name,
+        path,
+        create_time,
     }
 }
 
@@ -435,7 +505,7 @@ pub fn list_listening_ports(
             (
                 "system".to_string(),
                 false,
-                Some("Windows 核心系统服务进程，受保护禁止强杀".into()),
+                Some("系统核心服务进程，受保护禁止强杀".into()),
             )
         } else {
             ("user".to_string(), true, None)
@@ -546,6 +616,7 @@ pub fn precheck_port_conflict(
 
     // No TCP listener found — probe ephemeral bind on 127.0.0.1 & [::1] to catch WinNAT / Hyper-V
     // excluded port ranges (`WSAEACCES = 10013`) in <0.5ms.
+    #[cfg(windows)]
     for addr in [
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
@@ -574,6 +645,41 @@ pub fn precheck_port_conflict(
                         ),
                     });
                 }
+            }
+        }
+    }
+
+    // macOS: privileged ports (<1024) require root; report a non-killable reservation conflict.
+    #[cfg(unix)]
+    if port < 1024 {
+        for addr in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ] {
+            match TcpListener::bind(addr) {
+                Ok(listener) => {
+                    drop(listener);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Some(PortConflict {
+                        kind: "winnat_reserved".into(),
+                        port,
+                        pid: None,
+                        create_time: None,
+                        process_name: None,
+                        process_path: None,
+                        category: "system".into(),
+                        can_kill: false,
+                        managed_project_id: None,
+                        managed_project_name: None,
+                        message: format!(
+                            "端口 {} 属于 macOS 特权端口（<1024），普通用户无权监听，请改用 1024 以上端口",
+                            port
+                        ),
+                    });
+                }
+                Err(_) => {}
             }
         }
     }
@@ -699,13 +805,91 @@ pub fn kill_process_safe(
     }
 }
 
-#[cfg(not(windows))]
+/// Safe external process termination on macOS with the same triple guardrails:
+/// 1. Reject Docker host relays & protected system processes
+/// 2. Reject DevDeck managed project PIDs (must stop project gracefully)
+/// 3. Verify process start timestamp before signalling (anti PID-reuse TOCTOU)
+/// Sends `SIGTERM`, waits up to 3s, then escalates to `SIGKILL`.
+#[cfg(unix)]
 pub fn kill_process_safe(
-    _pid: u32,
-    _expected_create_time: u64,
-    _managed_pid_map: &HashMap<u32, ManagedProjectOwnership>,
+    pid: u32,
+    expected_create_time: u64,
+    managed_pid_map: &HashMap<u32, ManagedProjectOwnership>,
 ) -> Result<(), String> {
-    Err("仅支持 Windows 平台".into())
+    use std::time::{Duration, Instant};
+
+    if pid <= 1 {
+        return Err("禁止终止系统核心进程".into());
+    }
+    if pid == std::process::id() {
+        return Err("禁止终止 DevDeck 自身进程".into());
+    }
+    if let Some(owner) = managed_pid_map.get(&pid) {
+        return Err(format!(
+            "PID {} 归属于工作台受管项目「{}」，请直接在工作台优雅停止该项目",
+            pid, owner.project_name
+        ));
+    }
+
+    let meta = query_process_meta(pid);
+    if is_docker_wsl_host(&meta.name) {
+        return Err(format!(
+            "进程 {} (PID: {}) 为 Docker 宿主转发进程，已拦截强杀以防破坏容器网络，请停止对应容器",
+            meta.name, pid
+        ));
+    }
+    if is_system_protected_process(pid, &meta.name) {
+        return Err(format!(
+            "进程 {} (PID: {}) 为受保护系统核心进程，禁止强杀",
+            meta.name, pid
+        ));
+    }
+    if meta.path.is_empty() && meta.create_time == 0 {
+        return Err(format!("进程 PID {} 已退出或不存在", pid));
+    }
+    if expected_create_time != 0
+        && meta.create_time != 0
+        && meta.create_time != expected_create_time
+    {
+        return Err(format!(
+            "PID {} 的进程创建时间不匹配（PID 已被新进程复用），已自动取消强杀防止误杀",
+            pid
+        ));
+    }
+
+    let term_res = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if term_res != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EPERM) {
+            return Err(format!(
+                "权限不足：无法终止 {} (PID: {})。该进程可能由其他用户或系统以更高权限运行",
+                meta.name, pid
+            ));
+        }
+        return Err(format!("终止进程 {} (PID: {}) 失败: {}", meta.name, pid, err));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    while Instant::now() < deadline {
+        let alive = unsafe { libc::kill(pid as i32, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return Ok(());
+        }
+        if expected_create_time != 0 {
+            let now = crate::sys_macos::process_start_time_us(pid);
+            if now != 0 && now != expected_create_time {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -792,11 +976,22 @@ mod tests {
 
     #[test]
     fn test_protection_classification_and_url_rewrite() {
-        assert!(is_docker_wsl_host("com.docker.backend.exe"));
-        assert!(is_docker_wsl_host("wslrelay.exe"));
-        assert!(is_docker_wsl_host("vpnkit.exe"));
-        assert!(is_docker_wsl_host("vmwp.exe"));
-        assert!(!is_docker_wsl_host("node.exe"));
+        #[cfg(windows)]
+        {
+            assert!(is_docker_wsl_host("com.docker.backend.exe"));
+            assert!(is_docker_wsl_host("wslrelay.exe"));
+            assert!(is_docker_wsl_host("vpnkit.exe"));
+            assert!(is_docker_wsl_host("vmwp.exe"));
+            assert!(!is_docker_wsl_host("node.exe"));
+        }
+        #[cfg(unix)]
+        {
+            assert!(is_docker_wsl_host("com.docker.backend"));
+            assert!(is_docker_wsl_host("com.docker.vpnkit"));
+            assert!(is_docker_wsl_host("vpnkit"));
+            assert!(is_docker_wsl_host("docker-proxy"));
+            assert!(!is_docker_wsl_host("node"));
+        }
 
         assert_eq!(
             rewrite_local_access_url("http://0.0.0.0:5173/app"),

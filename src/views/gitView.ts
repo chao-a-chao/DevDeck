@@ -10,6 +10,7 @@ import {
 } from "../api/tauri";
 import { store } from "../store";
 import { byId, copyToClipboard, createEl, showToast } from "../utils/dom";
+import { IS_MACOS } from "../utils/platform";
 import {
   buildCompactFileTree,
   computeCommitGraphLayout,
@@ -967,7 +968,9 @@ export class GitView {
       title = "未在系统 PATH 中检测到 Git";
       desc =
         message ??
-        "请安装 Git for Windows 或在项目配置的 extraPaths 中补充 git.exe 所在目录后重试。";
+        (IS_MACOS
+          ? "请运行 xcode-select --install 安装命令行工具（自带 git），或在项目配置的 extraPaths 中补充 git 所在目录后重试。"
+          : "请安装 Git for Windows 或在项目配置的 extraPaths 中补充 git.exe 所在目录后重试。");
     } else if (kind === "error") {
       glyph = "!";
       title = "读取 Git 仓库信息失败";
@@ -1595,7 +1598,11 @@ export class GitView {
           type: "button",
           title:
             file.kind === "deleted"
-              ? "在资源管理器中打开所在父目录"
+              ? IS_MACOS
+                ? "在访达中打开所在父目录"
+                : "在资源管理器中打开所在父目录"
+              : IS_MACOS
+              ? "在访达中显示该文件"
               : "在资源管理器中选中该文件",
           "data-git-action": "reveal-file",
           "data-repo-path": file.path,
@@ -2036,7 +2043,7 @@ export class GitView {
       try {
         await api.revealGitFileInExplorer(projectId, repoPath);
       } catch (err) {
-        showToast({ kind: "error", title: "资源管理器定位失败", message: String(err) });
+        showToast({ kind: "error", title: IS_MACOS ? "访达定位失败" : "资源管理器定位失败", message: String(err) });
       }
     }
   }

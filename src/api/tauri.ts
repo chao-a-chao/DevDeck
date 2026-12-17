@@ -3,12 +3,22 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { IS_MACOS } from "../utils/platform";
 import type { ThemeId } from "../utils/theme";
 
 export type { ThemeId };
 export type ProjectStatus = "stopped" | "starting" | "running" | "stopping" | "crashed";
 export type LogStream = "stdout" | "stderr" | "system";
 export type LogLevel = "info" | "warn" | "error";
+
+export interface PlatformInfo {
+  os: "macos" | "windows" | "linux";
+  arch: string;
+  isMacos: boolean;
+  isWindows: boolean;
+  defaultShell: string;
+  pathSeparator: string;
+}
 
 export interface AppSettings {
   theme: ThemeId;
@@ -466,17 +476,21 @@ export const api = {
     return typeof selected === "string" ? selected : null;
   },
 
+  getPlatformInfo: () => invoke<PlatformInfo>("get_platform_info"),
+
   pickExecutable: async (defaultPath?: string): Promise<string | null> => {
     const trimmed = defaultPath?.trim();
     const selected = await openDialog({
       directory: false,
       multiple: false,
-      title: "选择 IDE 可执行文件",
+      title: IS_MACOS ? "选择 IDE 可执行文件（CLI 脚本）" : "选择 IDE 可执行文件",
       defaultPath: trimmed && /[\\/]/.test(trimmed) ? trimmed : undefined,
-      filters: [
-        { name: "IDE 可执行程序", extensions: ["exe", "cmd", "bat"] },
-        { name: "所有文件", extensions: ["*"] },
-      ],
+      filters: IS_MACOS
+        ? [{ name: "所有文件", extensions: ["*"] }]
+        : [
+            { name: "IDE 可执行程序", extensions: ["exe", "cmd", "bat"] },
+            { name: "所有文件", extensions: ["*"] },
+          ],
     });
     return typeof selected === "string" ? selected : null;
   },

@@ -11,6 +11,7 @@ import {
 import { store } from "../store";
 import { byId, copyToClipboard, createEl, showToast } from "../utils/dom";
 import { buildXtermTheme, getCurrentThemeId, onThemeChange } from "../utils/theme";
+import { DEFAULT_TERMINAL_SHELL, IS_MACOS } from "../utils/platform";
 import { findHttpUrls, normalizeExternalUrl } from "../utils/url";
 
 export interface TerminalViewCallbacks {
@@ -113,7 +114,7 @@ export class TerminalView {
     });
 
     this.shellSelectEl.addEventListener("change", () => {
-      const nextShell = this.shellSelectEl.value || "powershell";
+      const nextShell = this.shellSelectEl.value || DEFAULT_TERMINAL_SHELL;
       store.setTerminalShell(nextShell);
       if (this.hostStatus?.elevatedReady && store.uiState.activeProjectId) {
         void this.startOrAttachActiveProject(true, true);
@@ -140,7 +141,9 @@ export class TerminalView {
         await api.killTerminal(pid);
         this.sessionRunning = false;
         this.syncActionButtons();
-        this.term?.writeln("\r\n\x1b[31m[已手动停止管理员终端会话，点击右上角「↻ 重启」可重新拉起]\x1b[0m");
+        this.term?.writeln(
+          `\r\n\x1b[31m[已手动停止${IS_MACOS ? "终端" : "管理员终端"}会话，点击右上角「↻ 重启」可重新拉起]\x1b[0m`
+        );
       } catch (err) {
         showToast({ kind: "error", title: "停止终端失败", message: String(err) });
       }
@@ -478,7 +481,7 @@ export class TerminalView {
 
   private populateShellOptions(shells: ShellInfo[]): void {
     if (!shells.length) return;
-    const desired = store.uiState.terminalShell || "powershell";
+    const desired = store.uiState.terminalShell || DEFAULT_TERMINAL_SHELL;
     const frag = document.createDocumentFragment();
     let hasDesired = false;
     for (const s of shells) {
@@ -495,6 +498,13 @@ export class TerminalView {
   }
 
   private syncAdminBadge(status: TerminalHostStatus | null): void {
+    if (IS_MACOS) {
+      // macOS has no UAC: the terminal is a native PTY running as the current user.
+      this.adminBadgeEl.textContent = "● 本机终端";
+      this.adminBadgeEl.classList.add("is-elevated");
+      this.adminBadgeEl.title = "本机用户终端（zsh / bash），在项目目录内直接运行";
+      return;
+    }
     if (status?.elevatedReady) {
       this.adminBadgeEl.textContent = "🛡 管理员";
       this.adminBadgeEl.classList.add("is-elevated");
@@ -514,9 +524,10 @@ export class TerminalView {
     this.sessionRunning = false;
     this.syncActionButtons();
 
-    this.authTitleEl.textContent = "启动管理员权限交互终端";
-    this.authDescEl.textContent =
-      "终端强制以 Windows 管理员身份运行。首次开启会弹出一次系统 UAC 授权以启动受保护的隔离终端宿主，本次会话内所有项目共享该权限，退出 DevDeck 时自动关闭。";
+    this.authTitleEl.textContent = IS_MACOS ? "启动交互终端" : "启动管理员权限交互终端";
+    this.authDescEl.textContent = IS_MACOS
+      ? "在项目目录内启动本机用户终端（zsh / bash / fish），退出 DevDeck 时自动关闭。"
+      : "终端强制以 Windows 管理员身份运行。首次开启会弹出一次系统 UAC 授权以启动受保护的隔离终端宿主，本次会话内所有项目共享该权限，退出 DevDeck 时自动关闭。";
 
     if (errorMessage) {
       this.authErrEl.textContent = errorMessage;
@@ -551,7 +562,11 @@ export class TerminalView {
     this.starting = true;
     this.authBtnEl.disabled = true;
     this.authBtnEl.textContent = userInitiated
-      ? "正在等待 UAC 管理员授权..."
+      ? IS_MACOS
+        ? "正在启动终端..."
+        : "正在等待 UAC 管理员授权..."
+      : IS_MACOS
+      ? "正在连接终端..."
       : "正在连接管理员终端...";
     this.syncActionButtons();
 
@@ -568,7 +583,7 @@ export class TerminalView {
       }
 
       const { cols, rows } = this.fitCanvasOnly();
-      const shell = this.shellSelectEl.value || store.uiState.terminalShell || "powershell";
+      const shell = this.shellSelectEl.value || store.uiState.terminalShell || DEFAULT_TERMINAL_SHELL;
 
       if (forceRestart || this.attachedProjectId !== project.id) {
         term.reset();
@@ -620,13 +635,13 @@ export class TerminalView {
       if (!this.hostStatus?.elevatedReady) {
         this.showAuthGate(msg);
       } else {
-        showToast({ kind: "error", title: "启动管理员终端失败", message: msg });
+        showToast({ kind: "error", title: IS_MACOS ? "启动终端失败" : "启动管理员终端失败", message: msg });
       }
     } finally {
       if (seq === this.attachSeq) {
         this.starting = false;
         this.authBtnEl.disabled = false;
-        this.authBtnEl.textContent = "🛡 授权并启动管理员终端";
+        this.authBtnEl.textContent = IS_MACOS ? "启动终端" : "🛡 授权并启动管理员终端";
         this.syncActionButtons();
       }
     }
@@ -644,7 +659,7 @@ export class TerminalView {
         this.sessionRunning = payload.running;
         if (!payload.running && payload.exitCode !== null) {
           term.writeln(
-            `\r\n\x1b[33m[管理员终端已退出，退出码 ${payload.exitCode}，点击「↻ 重启」可重新启动]\x1b[0m`
+            `\r\n\x1b[33m[${IS_MACOS ? "终端" : "管理员终端"}已退出，退出码 ${payload.exitCode}，点击「↻ 重启」可重新启动]\x1b[0m`
           );
         }
         this.syncActionButtons();
@@ -658,7 +673,7 @@ export class TerminalView {
         this.sessionRunning = false;
         this.syncActionButtons();
         term.writeln(
-          `\r\n\x1b[33m[管理员终端进程已退出${
+          `\r\n\x1b[33m[${IS_MACOS ? "终端" : "管理员终端"}进程已退出${
             payload.exitCode !== null ? `（退出码 ${payload.exitCode}）` : ""
           }，点击右上角「↻ 重启」可重新启动]\x1b[0m`
         );

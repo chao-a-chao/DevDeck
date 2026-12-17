@@ -230,6 +230,9 @@ mod win_impl {
         }
     }
 
+    /// Named pipe handle carrying one of the managed process's output streams.
+    pub type ProcessPipe = NamedPipeServer;
+
     /// Represents a live Win32 Job Object holding a managed process tree.
     #[derive(Debug)]
     pub struct ManagedJob {
@@ -759,5 +762,5 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{
     query_process_create_time, spawn_detached_no_window, spawn_elevated_detached, spawn_in_job,
-    ManagedJob, SpawnedJobProcess,
+    ManagedJob, ProcessPipe, SpawnedJobProcess,
 };

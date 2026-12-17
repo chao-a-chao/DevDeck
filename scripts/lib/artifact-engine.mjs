@@ -13,6 +13,8 @@ const MB = 1024 * 1024;
 const GB = 1024 * 1024 * 1024;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const IS_WIN = process.platform === "win32";
+const IS_MAC = process.platform === "darwin";
 
 export const DEFAULT_CONFIG = {
   version: 1,
@@ -441,7 +443,10 @@ function inspectSingleBuildUnit(crateName, hash, hashDir, fpDir, outDir, dirMeas
 
   const hasRlib = outFiles.some((f) => f.endsWith(".rlib"));
   const hasRmeta = outFiles.some((f) => f.endsWith(".rmeta"));
-  const hasExe = outFiles.some((f) => f.endsWith(".exe"));
+  // Windows binaries end with `.exe`; POSIX binaries (e.g. `devdeck`) have no extension.
+  const hasExe = outFiles.some(
+    (f) => f.endsWith(".exe") || (!f.includes(".") && !f.startsWith("."))
+  );
   const hasDll = outFiles.some((f) => f.endsWith(".dll"));
   const hasStaticLib = outFiles.some(
     (f) => f.endsWith(".lib") && !f.endsWith(".dll.lib") && f !== "resource.lib"
@@ -1305,7 +1310,8 @@ export function listArchivedReleases(releasesDir) {
       (e) =>
         e.name === "release-manifest.json" ||
         e.name.endsWith(".exe") ||
-        e.name.endsWith(".msi")
+        e.name.endsWith(".msi") ||
+        e.name.endsWith(".dmg")
     );
     if (hasFlatRelease) {
       let version = null;
@@ -1407,8 +1413,9 @@ export function archiveAndPurgeRelease(config, options = {}) {
   const meta = readAppMetadata(config);
   const candidates = [];
 
-  // 1. Standalone exe (required only when archiving)
-  const exePath = path.join(releaseDir, `${meta.binName}.exe`);
+  // 1. Standalone binary (required only when archiving). Windows: `devdeck.exe`, macOS/Linux: `devdeck`.
+  const binExt = IS_WIN ? ".exe" : "";
+  const exePath = path.join(releaseDir, `${meta.binName}${binExt}`);
   if (archive && config.release.archiveStandaloneExe) {
     if (!fs.existsSync(exePath)) {
       throw new Error(`未找到主程序成品 ${exePath}，已中止清理以保护现场`);
@@ -1417,24 +1424,38 @@ export function archiveAndPurgeRelease(config, options = {}) {
     if (sz <= 0) {
       throw new Error(`主程序成品异常（0 字节）：${exePath}`);
     }
-    candidates.push({ kind: "standalone-exe", src: exePath, filename: `${meta.binName}.exe`, size: sz });
+    candidates.push({
+      kind: IS_WIN ? "standalone-exe" : "standalone-bin",
+      src: exePath,
+      filename: `${meta.binName}${binExt}`,
+      size: sz,
+    });
   }
 
-  // 2. NSIS / MSI bundle installers (required when bundling is active)
+  // 2. Bundle installers (required when bundling is active).
+  // Windows: NSIS `.exe` / MSI `.msi`; macOS: DMG `.dmg` (the `.app` bundle is inside the DMG).
   const bundleDir = path.join(releaseDir, "bundle");
   const bundleFiles = [];
+  const bundleTargets = IS_MAC
+    ? [{ sub: "dmg", exts: [".dmg"] }]
+    : IS_WIN
+      ? [
+          { sub: "nsis", exts: [".exe"] },
+          { sub: "msi", exts: [".msi"] },
+        ]
+      : [{ sub: "appimage", exts: [".AppImage"] }, { sub: "deb", exts: [".deb"] }];
   if (fs.existsSync(bundleDir)) {
-    for (const sub of ["nsis", "msi"]) {
-      const subDir = path.join(bundleDir, sub);
+    for (const target of bundleTargets) {
+      const subDir = path.join(bundleDir, target.sub);
       if (!fs.existsSync(subDir)) continue;
       for (const entry of fs.readdirSync(subDir, { withFileTypes: true })) {
         if (!entry.isFile()) continue;
-        if (entry.name.endsWith(".exe") || entry.name.endsWith(".msi")) {
+        if (target.exts.some((ext) => entry.name.endsWith(ext))) {
           const full = path.join(subDir, entry.name);
           const sz = fs.statSync(full).size;
           if (sz > 0) {
             bundleFiles.push({
-              kind: `installer-${sub}`,
+              kind: `installer-${target.sub}`,
               src: full,
               filename: entry.name,
               size: sz,
@@ -1446,14 +1467,15 @@ export function archiveAndPurgeRelease(config, options = {}) {
   }
 
   if (archive && !noBundle && bundleFiles.length === 0) {
+    const hint = IS_MAC ? ".dmg" : IS_WIN ? ".exe/.msi" : ".AppImage/.deb";
     throw new Error(
-      `未在 ${bundleDir} 找到安装包成品（.exe/.msi），已中止清理以保护现场（若使用 --no-bundle 请同时传入 --no-bundle）`
+      `未在 ${bundleDir} 找到安装包成品（${hint}），已中止清理以保护现场（若使用 --no-bundle 请同时传入 --no-bundle）`
     );
   }
   for (const bf of bundleFiles) candidates.push(bf);
 
-  // 3. Optional PDB symbols
-  if (keepPdb) {
+  // 3. Optional PDB symbols (Windows only)
+  if (keepPdb && IS_WIN) {
     const pdbPath = path.join(releaseDir, `${meta.binName}.pdb`);
     if (fs.existsSync(pdbPath) && fs.statSync(pdbPath).size > 0) {
       candidates.push({

@@ -16,6 +16,7 @@ import {
   parseArgsString,
   showToast,
 } from "../utils/dom";
+import { IS_MACOS } from "../utils/platform";
 import {
   applyThemeToDocument,
   normalizeThemeId,
@@ -863,7 +864,9 @@ export class ModalManager {
     const editorInput = createEl("input", {
       className: "input input-mono",
       attrs: {
-        placeholder: "例如 C:\\Program Files\\Microsoft VS Code\\Code.exe 或 code",
+        placeholder: IS_MACOS
+          ? "例如 /Applications/Visual Studio Code.app 或 code"
+          : "例如 C:\\Program Files\\Microsoft VS Code\\Code.exe 或 code",
         value: s.defaultEditor,
         autocomplete: "off",
         spellcheck: "false",
@@ -872,7 +875,12 @@ export class ModalManager {
     const browseEditorBtn = createEl("button", {
       className: "btn btn-secondary",
       text: "浏览选择",
-      attrs: { type: "button", title: "选择本机 IDE 的 .exe / .cmd 可执行文件" },
+      attrs: {
+        type: "button",
+        title: IS_MACOS
+          ? "选择本机 IDE 的可执行文件（CLI 脚本）"
+          : "选择本机 IDE 的 .exe / .cmd 可执行文件",
+      },
     });
     const detectEditorBtn = createEl("button", {
       className: "btn btn-ghost",
@@ -882,7 +890,9 @@ export class ModalManager {
 
     const editorHint = createEl("div", {
       className: "field-hint",
-      text: "支持直接选择/粘贴 IDE 可执行文件完整地址（.exe / .cmd）或填写 PATH 命令；全部项目的「IDE 打开」均使用此全局配置。",
+      text: IS_MACOS
+        ? "支持填写 .app 应用路径（如 /Applications/Visual Studio Code.app）、应用内 CLI 脚本路径或 PATH 命令；全部项目的「IDE 打开」均使用此全局配置。"
+        : "支持直接选择/粘贴 IDE 可执行文件完整地址（.exe / .cmd）或填写 PATH 命令；全部项目的「IDE 打开」均使用此全局配置。",
     });
     const editorPresets = createEl("div", { className: "script-chips" });
 
@@ -967,7 +977,9 @@ export class ModalManager {
         const detected = await api.detectInstalledIdes();
         renderEditorChips(detected);
         if (detected.length > 0) {
-          editorHint.textContent = `已在本机探测到 ${detected.length} 个 IDE，点击下方标签可一键填入实际地址（也可手动浏览选择任意 .exe / .cmd）。`;
+          editorHint.textContent = IS_MACOS
+            ? `已在本机探测到 ${detected.length} 个 IDE，点击下方标签可一键填入实际地址（也可手动填写 .app 或 CLI 路径）。`
+            : `已在本机探测到 ${detected.length} 个 IDE，点击下方标签可一键填入实际地址（也可手动浏览选择任意 .exe / .cmd）。`;
         } else if (showFeedback) {
           editorHint.textContent = "未在常见安装目录探测到 IDE，请点击「浏览选择」手动指定可执行文件地址。";
         }
@@ -989,7 +1001,9 @@ export class ModalManager {
     editorField.appendChild(
       createEl("label", {
         className: "field-label",
-        text: "默认 IDE 地址（全局生效 · 自动无黑框调用 .exe / .cmd）",
+        text: IS_MACOS
+          ? "默认 IDE 地址（全局生效 · 支持 .app 应用或 CLI 命令）"
+          : "默认 IDE 地址（全局生效 · 自动无黑框调用 .exe / .cmd）",
       })
     );
     const editorRow = createEl("div", { className: "input-with-btn" });
@@ -997,8 +1011,8 @@ export class ModalManager {
     editorField.append(editorRow, editorHint, editorPresets);
 
     const openEditorAsAdmin = makeSettingsToggle(
-      "以系统管理员权限打开 IDE（UAC 提权）",
-      s.openEditorAsAdmin ?? true
+      IS_MACOS ? "以管理员权限打开 IDE" : "以系统管理员权限打开 IDE（UAC 提权）",
+      IS_MACOS ? false : s.openEditorAsAdmin ?? true
     );
 
     const minimizeTray = makeSettingsToggle(
@@ -1006,7 +1020,9 @@ export class ModalManager {
       s.minimizeToTray
     );
     const releaseWebview = makeSettingsToggle(
-      "托盘驻留时销毁释放 WebView2（< 10MB 极致内存）",
+      IS_MACOS
+        ? "托盘驻留时销毁释放 WKWebView（< 10MB 极致内存）"
+        : "托盘驻留时销毁释放 WebView2（< 10MB 极致内存）",
       s.releaseWebviewOnTray
     );
     const injectEnv = makeSettingsToggle(
@@ -1014,7 +1030,9 @@ export class ModalManager {
       s.injectFullstackEnv
     );
     const autoStart = makeSettingsToggle(
-      "Windows 开机自启（静默直入托盘模式）",
+      IS_MACOS
+        ? "登录时自动启动（静默进入菜单栏托盘）"
+        : "Windows 开机自启（静默直入托盘模式）",
       s.autoStartOnBoot
     );
 
@@ -1038,10 +1056,12 @@ export class ModalManager {
       wrapField("单项目日志总内存硬上限 (MB)", maxBytesMbInput)
     );
 
+    body.append(themeSection, editorField);
+    // UAC elevation has no macOS equivalent: hide the toggle on Unix.
+    if (!IS_MACOS) {
+      body.append(openEditorAsAdmin.row);
+    }
     body.append(
-      themeSection,
-      editorField,
-      openEditorAsAdmin.row,
       minimizeTray.row,
       releaseWebview.row,
       injectEnv.row,
@@ -1071,7 +1091,7 @@ export class ModalManager {
       const nextSettings: AppSettings = {
         theme: selectedTheme,
         defaultEditor: normalizeEditorAddress(editorInput.value) || "code",
-        openEditorAsAdmin: openEditorAsAdmin.input.checked,
+        openEditorAsAdmin: IS_MACOS ? false : openEditorAsAdmin.input.checked,
         minimizeToTray: minimizeTray.input.checked,
         releaseWebviewOnTray: releaseWebview.input.checked,
         injectFullstackEnv: injectEnv.input.checked,

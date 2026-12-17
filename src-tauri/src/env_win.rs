@@ -108,6 +108,40 @@ fn expand_once(input: &str, env: &WinEnvMap) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
+        // POSIX shells use `$VAR` / `${VAR}`; Windows uses `%VAR%`. Support the
+        // matching syntax per platform (plus `%VAR%` on Unix for legacy configs).
+        #[cfg(unix)]
+        if bytes[i] == b'$' {
+            let rest = &input[i + 1..];
+            if let Some(after) = rest.strip_prefix('{') {
+                if let Some(close) = after.find('}') {
+                    let var_name = &after[..close];
+                    if !var_name.is_empty() {
+                        if let Some(val) = env.get(var_name) {
+                            out.push_str(val);
+                            i = i + 1 + 1 + close + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                let name_len = rest
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                    .count();
+                if name_len > 0 {
+                    let var_name = &rest[..name_len];
+                    if let Some(val) = env.get(var_name) {
+                        out.push_str(val);
+                        i += 1 + name_len;
+                        continue;
+                    }
+                }
+            }
+            out.push('$');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' {
             if let Some(rel_end) = input[i + 1..].find('%') {
                 let end = i + 1 + rel_end;
@@ -273,6 +307,7 @@ pub fn build_merged_env(
 }
 
 /// Read live HKLM & HKCU registry Environment tables and assemble the fresh environment.
+#[cfg(windows)]
 pub fn build_fresh_project_env(
     extra_paths: &[String],
     project_env: &BTreeMap<String, String>,
@@ -281,6 +316,112 @@ pub fn build_fresh_project_env(
     let base = WinEnvMap::from_current_process();
     let snapshot = read_windows_registry_env();
     build_merged_env(base, &snapshot, extra_paths, project_env, inject_fullstack_env)
+}
+
+/// macOS/Linux counterpart: merge the current process env with the user's login-shell
+/// environment (critical for GUI apps launched from Finder/Dock whose PATH is minimal and
+/// misses Homebrew `/opt/homebrew/bin`, nvm, pyenv, etc.), then apply project overrides.
+#[cfg(unix)]
+pub fn build_fresh_project_env(
+    extra_paths: &[String],
+    project_env: &BTreeMap<String, String>,
+    inject_fullstack_env: bool,
+) -> WinEnvMap {
+    let base = WinEnvMap::from_current_process();
+    let snapshot = read_windows_registry_env();
+    build_merged_env_unix(base, &snapshot, extra_paths, project_env, inject_fullstack_env)
+}
+
+#[cfg(unix)]
+fn build_merged_env_unix(
+    base_env: WinEnvMap,
+    login: &RegistryEnvSnapshot,
+    extra_paths: &[String],
+    project_env: &BTreeMap<String, String>,
+    inject_fullstack_env: bool,
+) -> WinEnvMap {
+    let mut env = base_env;
+    let fallback_process_path = env.get("PATH").map(|s| s.to_string());
+
+    let mut login_path: Option<String> = None;
+    let mut expand_keys: Vec<String> = Vec::new();
+
+    for entry in &login.hklm {
+        if entry.name == "PATH" || entry.name.eq_ignore_ascii_case("Path") {
+            login_path = Some(entry.value.clone());
+        } else {
+            env.insert(entry.name.clone(), entry.value.clone());
+        }
+    }
+    for entry in &login.hkcu {
+        if entry.name == "PATH" || entry.name.eq_ignore_ascii_case("Path") {
+            login_path = Some(entry.value.clone());
+        } else {
+            env.insert(entry.name.clone(), entry.value.clone());
+        }
+    }
+
+    if inject_fullstack_env {
+        env.insert("FORCE_COLOR".into(), "1".into());
+        env.insert("CLICOLOR_FORCE".into(), "1".into());
+        env.insert("SPRING_OUTPUT_ANSI_ENABLED".into(), "ALWAYS".into());
+        env.insert("PYTHONUTF8".into(), "1".into());
+        env.insert("PYTHONUNBUFFERED".into(), "1".into());
+    }
+
+    let mut project_path_override: Option<String> = None;
+    for (k, v) in project_env {
+        if k.eq_ignore_ascii_case("PATH") {
+            project_path_override = Some(v.clone());
+        } else {
+            env.insert(k.clone(), v.clone());
+            if v.contains('$') || v.contains('%') {
+                expand_keys.push(k.clone());
+            }
+        }
+    }
+
+    for key in expand_keys {
+        if let Some(raw) = env.get(&key).map(|s| s.to_string()) {
+            let expanded = env.expand_vars(&raw);
+            env.insert(key, expanded);
+        }
+    }
+
+    let mut path_segments: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_path_list = |raw_list: &str| {
+        let effective = env.expand_vars(raw_list);
+        for seg in effective.split(':') {
+            let trimmed = seg.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = trimmed.trim_end_matches('/').to_string();
+            if norm.is_empty() {
+                continue;
+            }
+            if seen.insert(norm.clone()) {
+                path_segments.push(trimmed.to_string());
+            }
+        }
+    };
+
+    for p in extra_paths {
+        push_path_list(p);
+    }
+    if let Some(ref proj_p) = project_path_override {
+        push_path_list(proj_p);
+    }
+    if let Some(ref lp) = login_path {
+        push_path_list(lp);
+    }
+    if let Some(ref proc_p) = fallback_process_path {
+        push_path_list(proc_p);
+    }
+
+    env.insert("PATH".into(), path_segments.join(":"));
+    env
 }
 
 #[cfg(windows)]
@@ -386,16 +527,144 @@ pub fn read_windows_registry_env() -> RegistryEnvSnapshot {
     }
 }
 
-#[cfg(not(windows))]
+/// On macOS/Linux, "registry environment" is emulated by capturing the user's login shell
+/// environment (`$SHELL -ilc 'env -0'`). Results are cached briefly so a single start/terminal
+/// operation never spawns the shell twice, while edits to `.zshrc` still take effect without
+/// restarting DevDeck.
+#[cfg(unix)]
 pub fn read_windows_registry_env() -> RegistryEnvSnapshot {
-    RegistryEnvSnapshot::default()
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, RegistryEnvSnapshot)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((at, snap)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_millis(1500) {
+                return snap.clone();
+            }
+        }
+    }
+
+    let snapshot = capture_login_shell_env();
+    if !snapshot.hklm.is_empty() || !snapshot.hkcu.is_empty() {
+        *cache.lock().unwrap() = Some((Instant::now(), snapshot.clone()));
+    }
+    snapshot
+}
+
+/// Spawn `$SHELL -ilc 'env -0'` with a hard timeout and parse NUL-separated `KEY=VALUE` pairs.
+#[cfg(unix)]
+fn capture_login_shell_env() -> RegistryEnvSnapshot {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/zsh".to_string());
+
+    let mut child = match Command::new(&shell)
+        .args(["-ilc", "env -0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return RegistryEnvSnapshot::default(),
+    };
+
+    let mut stdout_pipe = match child.stdout.take() {
+        Some(p) => p,
+        None => return RegistryEnvSnapshot::default(),
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > Duration::from_millis(3500) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => break,
+        }
+    }
+    let raw = reader.join().unwrap_or_default();
+    if timed_out && raw.is_empty() {
+        return RegistryEnvSnapshot::default();
+    }
+
+    let mut non_path: Vec<RegistryEnvEntry> = Vec::new();
+    let mut path_entry: Option<RegistryEnvEntry> = None;
+    let text = String::from_utf8_lossy(&raw);
+    for chunk in text.split('\0') {
+        if chunk.is_empty() {
+            continue;
+        }
+        // Interactive shells may prepend banner/noise lines before the first variable.
+        let cleaned = match chunk.rfind('\n') {
+            Some(pos) if chunk[..pos].find('=').map(|eq| eq < pos).unwrap_or(true) => {
+                &chunk[pos + 1..]
+            }
+            _ => chunk,
+        };
+        let Some(eq) = cleaned.find('=') else {
+            continue;
+        };
+        let key = &cleaned[..eq];
+        let value = &cleaned[eq + 1..];
+        if key.is_empty()
+            || key.contains(' ')
+            || key.contains(':')
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        if matches!(key, "_" | "SHLVL" | "PWD" | "OLDPWD" | "PS1" | "PS2") {
+            continue;
+        }
+        let entry = RegistryEnvEntry {
+            name: key.to_string(),
+            value: value.to_string(),
+            is_expand_sz: false,
+        };
+        if key == "PATH" {
+            path_entry = Some(entry);
+        } else {
+            non_path.push(entry);
+        }
+    }
+
+    RegistryEnvSnapshot {
+        hklm: non_path,
+        hkcu: path_entry.into_iter().collect(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCommand {
     /// Application passed as `lpApplicationName` to `CreateProcessW` (`.exe` directly, or `cmd.exe` for `.cmd`/`.bat`).
     pub application: PathBuf,
-    /// Full Win32 `lpCommandLine` string.
+    /// Full Win32 `lpCommandLine` string (display / Windows spawn only).
     pub command_line: String,
     /// Arguments portion only (without `argv[0]`), suitable for `ShellExecuteExW` `lpParameters`.
     pub parameters: String,
@@ -403,10 +672,13 @@ pub struct ResolvedCommand {
     pub is_batch: bool,
     /// Actual resolved target file on disk.
     pub resolved_path: PathBuf,
+    /// Structured argv (used by POSIX `spawn` implementations).
+    pub args: Vec<String>,
 }
 
 /// Resolve an executable using `which::which_in` with refreshed `PATH` and `PATHEXT`,
 /// then format the exact Win32 `lpApplicationName` + `lpCommandLine`.
+#[cfg(windows)]
 pub fn resolve_command(
     program: &str,
     args: &[String],
@@ -443,6 +715,7 @@ pub fn resolve_command(
             parameters,
             is_batch: true,
             resolved_path: resolved,
+            args: args.to_vec(),
         })
     } else {
         let parameters = build_direct_exe_parameters(args)?;
@@ -461,10 +734,104 @@ pub fn resolve_command(
             parameters,
             is_batch: false,
             resolved_path: resolved,
+            args: args.to_vec(),
         })
     }
 }
 
+/// Resolve an executable on POSIX using the refreshed `PATH` and the executable bit.
+#[cfg(unix)]
+pub fn resolve_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &WinEnvMap,
+) -> Result<ResolvedCommand, String> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return Err("启动命令不能为空".into());
+    }
+    let resolved = resolve_executable_path_unix(trimmed, cwd, env)?;
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(resolved.to_string_lossy().to_string());
+    argv.extend(args.iter().cloned());
+    let command_line = argv
+        .iter()
+        .map(|a| {
+            if a.contains(' ') || a.contains('"') {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let parameters = args.join(" ");
+    Ok(ResolvedCommand {
+        application: resolved.clone(),
+        command_line,
+        parameters,
+        is_batch: false,
+        resolved_path: resolved,
+        args: args.to_vec(),
+    })
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file() && (m.permissions().mode() & 0o111) != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+fn resolve_executable_path_unix(program: &str, cwd: &Path, env: &WinEnvMap) -> Result<PathBuf, String> {
+    let path_var = env.get("PATH").unwrap_or("");
+
+    // Explicit path (absolute or relative to cwd)
+    if program.contains('/') {
+        let candidate = Path::new(program);
+        let abs = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            cwd.join(candidate)
+        };
+        if is_executable_file(&abs) {
+            return Ok(abs);
+        }
+        if abs.is_file() {
+            return Err(format!(
+                "`{}` 存在但没有可执行权限，请执行 chmod +x 后重试",
+                abs.display()
+            ));
+        }
+        return Err(format!("找不到可执行文件 `{}`", abs.display()));
+    }
+
+    // PATH lookup with executable-bit validation
+    if let Ok(found) = which::which_in(program, Some(path_var), cwd) {
+        return Ok(found);
+    }
+    for dir in path_var.split(':') {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(dir).join(program);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(format!(
+        "找不到可执行文件 `{}`（请检查工具是否已安装，或将其所在目录加入项目 extraPaths / 全局 PATH）",
+        program
+    ))
+}
+
+#[cfg(windows)]
 fn resolve_executable_path(
     program: &str,
     cwd: &Path,
@@ -718,6 +1085,37 @@ pub fn resolve_editor_command_for_target(
 ) -> Result<ResolvedCommand, String> {
     let (program, mut args) = parse_editor_command(raw_editor, env);
     let program_path = Path::new(&program);
+
+    #[cfg(unix)]
+    if program_path.is_dir() {
+        let is_app_bundle = program_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false);
+        if is_app_bundle {
+            let open_bin = PathBuf::from("/usr/bin/open");
+            let open_args = vec![
+                "-a".to_string(),
+                program.clone(),
+                target_path.to_string_lossy().to_string(),
+            ];
+            return Ok(ResolvedCommand {
+                application: open_bin,
+                command_line: format!("open -a \"{}\" \"{}\"", program, target_path.display()),
+                parameters: open_args.join(" "),
+                is_batch: false,
+                resolved_path: program_path.to_path_buf(),
+                args: open_args,
+            });
+        }
+        return Err(format!(
+            "配置的 IDE 地址「{}」是一个文件夹，请在「全局设置」中选择具体的 .app 应用程序或可执行文件",
+            program
+        ));
+    }
+
+    #[cfg(windows)]
     if program_path.is_dir() {
         return Err(format!(
             "配置的 IDE 地址「{}」是一个文件夹，请在「全局设置」中选择具体的 .exe / .cmd 可执行文件",
@@ -726,11 +1124,22 @@ pub fn resolve_editor_command_for_target(
     }
 
     args.push(target_path.to_string_lossy().to_string());
-    let resolved = resolve_command(&program, &args, work_dir, env).map_err(|_| {
-        format!(
-            "找不到 IDE 可执行程序「{}」，请点击右上角「设置」在全局设置中配置正确的 IDE 地址",
-            program
-        )
+    let resolved = resolve_command(&program, &args, work_dir, env).map_err(|e| {
+        #[cfg(unix)]
+        {
+            format!(
+                "找不到 IDE 可执行程序「{}」：{}。请点击右上角「设置」在全局设置中配置正确的 IDE 地址",
+                program, e
+            )
+        }
+        #[cfg(windows)]
+        {
+            let _ = &e;
+            format!(
+                "找不到 IDE 可执行程序「{}」，请点击右上角「设置」在全局设置中配置正确的 IDE 地址",
+                program
+            )
+        }
     })?;
 
     if is_non_ide_antigravity_desktop(&resolved.resolved_path) {
@@ -749,6 +1158,7 @@ pub fn resolve_editor_command_for_target(
     Ok(resolved)
 }
 
+#[cfg(windows)]
 fn resolve_gui_exe_from_cli_script(script: &Path, exe_names: &[&str]) -> Option<PathBuf> {
     if exe_names.is_empty() {
         return None;
@@ -995,13 +1405,9 @@ fn scan_uninstall_registry_ide_exes() -> Vec<(String, PathBuf)> {
     out
 }
 
-#[cfg(not(windows))]
-fn scan_uninstall_registry_ide_exes() -> Vec<(String, PathBuf)> {
-    Vec::new()
-}
-
 /// Probe locally installed IDEs on Windows (common install directories, JetBrains Toolbox,
 /// Windows Uninstall registry for custom drives, and fresh PATH).
+#[cfg(windows)]
 pub fn detect_installed_ides() -> Vec<DetectedIde> {
     let env = build_fresh_project_env(&[], &Default::default(), false);
     let path_var = env.get("Path").unwrap_or("");
@@ -1241,6 +1647,121 @@ pub fn detect_installed_ides() -> Vec<DetectedIde> {
     found
 }
 
+/// Probe locally installed IDEs on macOS: `/Applications`, `~/Applications`, and fresh PATH.
+/// Returns a CLI launcher inside the `.app` bundle when present (e.g. VS Code's `bin/code`),
+/// otherwise the `.app` bundle itself (opened via `open -a`).
+#[cfg(unix)]
+pub fn detect_installed_ides() -> Vec<DetectedIde> {
+    let env = build_fresh_project_env(&[], &Default::default(), false);
+    let path_var = env.get("PATH").unwrap_or("").to_string();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    let mut app_dirs: Vec<PathBuf> = vec![PathBuf::from("/Applications")];
+    if let Some(ref h) = home {
+        app_dirs.push(h.join("Applications"));
+    }
+    // Also probe the system Applications folder for bundled Apple/third-party apps
+    app_dirs.push(PathBuf::from("/System/Applications"));
+
+    let mut found: Vec<DetectedIde> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    let mut push_if_valid = |name: &str, candidate: PathBuf, source: &str| -> bool {
+        let is_app = candidate.is_dir()
+            && candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("app"))
+                .unwrap_or(false);
+        if !is_app && !candidate.is_file() {
+            return false;
+        }
+        let path_str = candidate.to_string_lossy().to_string();
+        let norm_name = name.to_ascii_lowercase();
+        if seen_names.contains(&norm_name) || seen_paths.contains(&path_str) {
+            return true;
+        }
+        seen_names.insert(norm_name);
+        seen_paths.insert(path_str.clone());
+        found.push(DetectedIde {
+            name: name.to_string(),
+            path: path_str,
+            source: source.to_string(),
+        });
+        true
+    };
+
+    // (display name, .app bundle name, optional CLI relative to bundle, PATH commands)
+    type MacIdeSpec<'a> = (&'a str, &'a str, Option<&'a str>, &'a [&'a str]);
+    let specs: &[MacIdeSpec<'_>] = &[
+        ("VS Code", "Visual Studio Code.app", Some("Contents/Resources/app/bin/code"), &["code"]),
+        ("VS Code Insiders", "Visual Studio Code - Insiders.app", Some("Contents/Resources/app/bin/code"), &["code-insiders"]),
+        ("Cursor", "Cursor.app", Some("Contents/Resources/app/bin/cursor"), &["cursor"]),
+        ("Antigravity IDE", "Antigravity IDE.app", None, &["antigravity-ide", "agy-ide"]),
+        ("Trae", "Trae.app", None, &["trae"]),
+        ("Windsurf", "Windsurf.app", Some("Contents/Resources/app/bin/windsurf"), &["windsurf"]),
+        ("Zed", "Zed.app", Some("Contents/MacOS/cli"), &["zed"]),
+        ("Sublime Text", "Sublime Text.app", Some("Contents/SharedSupport/bin/subl"), &["subl"]),
+    ];
+
+    for (name, bundle, cli_rel, path_cmds) in specs {
+        let mut matched = false;
+        for dir in &app_dirs {
+            let app = dir.join(bundle);
+            if app.is_dir() {
+                let chosen = cli_rel
+                    .map(|rel| app.join(rel))
+                    .filter(|p| p.is_file())
+                    .unwrap_or(app);
+                matched = push_if_valid(name, chosen, "detected");
+                if matched {
+                    break;
+                }
+            }
+        }
+        if !matched {
+            for cmd in *path_cmds {
+                if let Ok(resolved) = which::which_in(cmd, Some(path_var.as_str()), Path::new(".")) {
+                    if push_if_valid(name, resolved, "path") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // JetBrains IDEs (direct install / Toolbox in ~/Applications)
+    let jetbrains: &[(&str, &[&str])] = &[
+        ("WebStorm", &["WebStorm.app"]),
+        ("IntelliJ IDEA", &["IntelliJ IDEA.app", "IntelliJ IDEA CE.app"]),
+        ("PyCharm", &["PyCharm.app", "PyCharm CE.app"]),
+        ("GoLand", &["GoLand.app"]),
+        ("RustRover", &["RustRover.app"]),
+        ("PhpStorm", &["PhpStorm.app"]),
+        ("CLion", &["CLion.app"]),
+        ("Rider", &["Rider.app"]),
+    ];
+    for (name, bundles) in jetbrains {
+        let mut matched = false;
+        for dir in &app_dirs {
+            for bundle in *bundles {
+                let app = dir.join(bundle);
+                if app.is_dir() && push_if_valid(name, app, "detected") {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+    }
+
+    found
+}
+
+#[cfg(windows)]
 fn resolve_cmd_exe(env: &WinEnvMap) -> PathBuf {
     if let Some(comspec) = env.get("COMSPEC") {
         let p = PathBuf::from(comspec);
@@ -1657,6 +2178,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_resolve_editor_command_rejects_dir_and_resolves_real_exe() {
         let dir = tempfile::tempdir().unwrap();
@@ -1688,6 +2210,62 @@ mod tests {
         assert!(missing_err.contains("NoSuchIde.exe"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_editor_command_unix_dir_app_bundle_and_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("my-app");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let env = WinEnvMap::new();
+
+        // Plain directory is rejected with guidance pointing to global settings
+        let dir_err = resolve_editor_command(&dir.path().to_string_lossy(), &proj_dir, &env)
+            .unwrap_err();
+        assert!(dir_err.contains("文件夹"));
+        assert!(dir_err.contains("全局设置"));
+
+        // Executable with spaces in path resolves cleanly
+        let fake_bin = dir.path().join("My IDE");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved = resolve_editor_command(&fake_bin.to_string_lossy(), &proj_dir, &env)
+            .expect("should resolve unix executable with spaces");
+        assert_eq!(resolved.application, fake_bin);
+        assert_eq!(
+            resolved.args.last().map(String::as_str),
+            Some(proj_dir.to_string_lossy().as_ref())
+        );
+        assert!(resolved.command_line.contains(&proj_dir.to_string_lossy().to_string()));
+
+        // Existing file without executable bit produces chmod hint
+        let non_exec = dir.path().join("not-exec");
+        std::fs::write(&non_exec, b"stub").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let non_exec_err = resolve_editor_command(&non_exec.to_string_lossy(), &proj_dir, &env)
+            .unwrap_err();
+        assert!(non_exec_err.contains("chmod +x"), "got: {}", non_exec_err);
+
+        // .app bundle is opened via /usr/bin/open -a <bundle> <target>
+        let app_bundle = dir.path().join("Fake.app");
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        let app_resolved = resolve_editor_command(&app_bundle.to_string_lossy(), &proj_dir, &env)
+            .expect("should resolve .app bundle");
+        assert_eq!(app_resolved.application, PathBuf::from("/usr/bin/open"));
+        assert_eq!(app_resolved.args[0], "-a");
+        assert_eq!(app_resolved.args[1], app_bundle.to_string_lossy());
+        assert_eq!(app_resolved.args[2], proj_dir.to_string_lossy());
+
+        // Missing executable produces helpful global-settings guidance
+        let missing_err = resolve_editor_command("/NoSuchDir/NoSuchIde", &proj_dir, &env)
+            .unwrap_err();
+        assert!(missing_err.contains("全局设置"));
+        assert!(missing_err.contains("NoSuchIde"));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn test_antigravity_desktop_rejection_and_cli_to_gui_resolution() {
         let dir = tempfile::tempdir().unwrap();

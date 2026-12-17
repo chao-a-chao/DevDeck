@@ -111,3 +111,98 @@ jobs:
             releases/devdeck.exe
             releases/SHA256SUMS.txt
             releases/release-manifest.json
+
+  release-macos:
+    name: Build & Publish macOS (Apple Silicon) Release
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Verify manifest and tag versions
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          args=(scripts/release-notes.mjs --print-version)
+          if [ "$REF_TYPE" = "tag" ]; then
+            args+=(--verify-tag "$REF_NAME")
+          fi
+          ver="$(node "${args[@]}" | tr -d '[:space:]')"
+          if [ -z "$ver" ]; then exit 1; fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+          echo "[Release] Verified version: v$ver"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Rust stable (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@cargo-binstall
+
+      - name: Install Tauri CLI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo binstall -y tauri-cli --version "^2"
+          cargo tauri --version
+
+      - name: Run pre-release verification suite
+        run: |
+          npm run typecheck
+          npm run test:artifacts
+          npm run test:rust -- --no-clean
+
+      - name: Build & archive macOS deliverables
+        run: npm run tauri:build -- --keep-release-cache --skip-guard
+
+      - name: Generate Release Notes from CHANGELOG
+        run: node scripts/release-notes.mjs --out release-notes.md
+
+      - name: Stage macOS checksum and manifest copies
+        run: |
+          cp releases/SHA256SUMS.txt releases/SHA256SUMS-macos-arm64.txt
+          cp releases/release-manifest.json releases/release-manifest-macos-arm64.json
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: devdeck-v${{ steps.meta.outputs.version }}-macos-arm64
+          path: |
+            releases/DevDeck_${{ steps.meta.outputs.version }}_aarch64.dmg
+            releases/devdeck
+            releases/SHA256SUMS-macos-arm64.txt
+            releases/release-manifest-macos-arm64.json
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: DevDeck ${{ github.ref_name }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          files: |
+            releases/DevDeck_${{ steps.meta.outputs.version }}_aarch64.dmg
+            releases/devdeck
+            releases/SHA256SUMS-macos-arm64.txt
+            releases/release-manifest-macos-arm64.json

@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Lightweight Windows full-stack local development workbench",
+  "description": "Lightweight full-stack local development workbench for Windows & macOS",
   "scripts": {
     "dev": "node scripts/build.mjs --serve",
     "build": "node scripts/build.mjs",

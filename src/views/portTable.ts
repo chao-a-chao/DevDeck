@@ -1,6 +1,7 @@
 import { api, type PortInfo } from "../api/tauri";
 import { store } from "../store";
 import { byId, createEl, showToast } from "../utils/dom";
+import { IS_MACOS } from "../utils/platform";
 
 export class PortTableView {
   private tbody = byId("ports-tbody");
@@ -157,7 +158,7 @@ export class PortTableView {
         tdOwner.appendChild(
           createEl("span", {
             className: "tag tag-docker",
-            text: "🐳 Docker / WSL 映射端口",
+            text: IS_MACOS ? "🐳 Docker 端口转发" : "🐳 Docker / WSL 映射端口",
             attrs: { title: item.protectionReason ?? "" },
           })
         );

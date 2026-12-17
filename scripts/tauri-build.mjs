@@ -1,4 +1,6 @@
-import { spawn } from "child_process";
+import fs from "fs";
+import path from "path";
+import { spawn, spawnSync } from "child_process";
 import {
   archiveAndPurgeRelease,
   formatBytes,
@@ -39,6 +41,50 @@ function splitArgs(argv) {
   return { wrapper, passThrough };
 }
 
+function resolvePlatformConfigArgs(rootDir) {
+  // macOS needs its own bundle targets (.app/.dmg + icon.icns); merged over tauri.conf.json.
+  if (process.platform !== "darwin") return [];
+  const macConfig = path.join(rootDir, "src-tauri", "tauri.macos.conf.json");
+  return fs.existsSync(macConfig) ? ["--config", macConfig] : [];
+}
+
+/**
+ * Tauri's bundled `bundle_dmg.sh` relies on legacy `hdiutil`/AppleScript output that breaks on
+ * newer macOS releases, so we build the `.app` via Tauri and wrap it into a compressed DMG ourselves.
+ */
+function createMacDmg(rootDir) {
+  const tauriDir = path.join(rootDir, "src-tauri");
+  const confPath = path.join(tauriDir, "tauri.conf.json");
+  let productName = "DevDeck";
+  let version = "0.0.0";
+  try {
+    const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+    if (conf.productName) productName = conf.productName;
+    if (conf.version) version = conf.version;
+  } catch (_) {}
+
+  const appPath = path.join(tauriDir, "target", "release", "bundle", "macos", `${productName}.app`);
+  if (!fs.existsSync(appPath)) {
+    throw new Error(`未找到 .app 产物: ${appPath}`);
+  }
+  const arch = process.arch === "arm64" ? "aarch64" : "x64";
+  const dmgDir = path.join(tauriDir, "target", "release", "bundle", "dmg");
+  fs.mkdirSync(dmgDir, { recursive: true });
+  const dmgPath = path.join(dmgDir, `${productName}_${version}_${arch}.dmg`);
+
+  console.log(`[DevDeck Build] 生成 DMG: ${dmgPath}`);
+  const res = spawnSync(
+    "hdiutil",
+    ["create", "-volname", productName, "-srcfolder", appPath, "-ov", "-format", "UDZO", dmgPath],
+    { stdio: "inherit" }
+  );
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`hdiutil create 失败 (exit=${res.status})`);
+  }
+  return dmgPath;
+}
+
 function runCargoTauriBuild(passThrough, cwd) {
   return new Promise((resolve, reject) => {
     const child = spawn("cargo", ["tauri", "build", ...passThrough], {
@@ -59,11 +105,13 @@ async function main() {
   const config = loadConfig();
   const startMs = Date.now();
 
+  const platformArgs = resolvePlatformConfigArgs(config.rootDir);
+  const buildArgs = [...platformArgs, ...passThrough];
   console.log(
-    `[DevDeck Build] 启动 cargo tauri build ${passThrough.join(" ")}`.trim()
+    `[DevDeck Build] 启动 cargo tauri build ${buildArgs.join(" ")}`.trim()
   );
 
-  const exitCode = await runCargoTauriBuild(passThrough, config.rootDir);
+  const exitCode = await runCargoTauriBuild(buildArgs, config.rootDir);
   const buildElapsedSec = ((Date.now() - startMs) / 1000).toFixed(1);
 
   if (exitCode !== 0) {
@@ -83,6 +131,10 @@ async function main() {
   let totalReclaimed = 0;
 
   if (!wrapper.isDebugBuild) {
+    if (process.platform === "darwin" && !wrapper.noBundle) {
+      createMacDmg(config.rootDir);
+    }
+
     const relRes = archiveAndPurgeRelease(config, {
       dryRun: wrapper.dryRunClean,
       archive: config.release.archiveOnBuild,

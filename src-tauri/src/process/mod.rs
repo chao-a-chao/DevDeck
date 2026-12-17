@@ -1,5 +1,19 @@
+#[cfg(windows)]
 pub mod job_win;
+#[cfg(unix)]
+pub mod job_unix;
 pub mod log_buffer;
+
+#[cfg(windows)]
+pub use job_win::{
+    run_internal_ctrl_c_if_requested, spawn_detached_no_window, spawn_elevated_detached,
+    spawn_in_job, ManagedJob, ProcessPipe,
+};
+#[cfg(unix)]
+pub use job_unix::{
+    run_internal_ctrl_c_if_requested, spawn_detached_no_window, spawn_elevated_detached,
+    spawn_in_job, ManagedJob, ProcessPipe,
+};
 
 use crate::config::{AppSettings, ConfigStore, ProjectConfig, ProjectGroup, UiState, WorkspaceConfig};
 use crate::env_win::{
@@ -15,9 +29,6 @@ use crate::ports::{
     rewrite_local_access_url, scan_raw_tcp_listeners, ManagedProjectOwnership, PortBinding,
     PortConflict, PortInfo,
 };
-use crate::process::job_win::{
-    spawn_detached_no_window, spawn_elevated_detached, spawn_in_job, ManagedJob,
-};
 use crate::process::log_buffer::{
     extract_line_insight, BuildProgress, BuildSignal, ConflictHint, LineDecoder, LogLine,
     LogStream, LogStreamPayload, ProjectLogBuffer,
@@ -30,6 +41,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter};
+#[cfg(windows)]
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
@@ -952,7 +964,7 @@ impl ProcessManager {
         project_id: String,
         generation: u64,
         stream: LogStream,
-        mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+        mut pipe: ProcessPipe,
     ) {
         let pm = Arc::clone(self);
         tokio::spawn(async move {
@@ -2274,7 +2286,7 @@ impl ProcessManager {
         .map_err(|e| format!("启动编辑器任务异常: {}", e))?
     }
 
-    /// Open a managed project directory in Windows Explorer.
+    /// Open a managed project directory in the system file manager (Explorer / Finder).
     pub async fn open_in_explorer(&self, project_id: &str) -> Result<(), String> {
         let cwd = {
             let cfg = self.config.read().await;
@@ -2291,12 +2303,16 @@ impl ProcessManager {
                 return Err(format!("项目目录不存在: {}", cwd.display()));
             }
             let env = build_fresh_project_env(&[], &Default::default(), false);
+            #[cfg(windows)]
+            let opener = "explorer.exe";
+            #[cfg(unix)]
+            let opener = "open";
             let resolved =
-                resolve_command("explorer.exe", &[cwd.to_string_lossy().to_string()], &cwd, &env)?;
+                resolve_command(opener, &[cwd.to_string_lossy().to_string()], &cwd, &env)?;
             spawn_detached_no_window(&resolved, &cwd, &env)
         })
         .await
-        .map_err(|e| format!("打开资源管理器任务异常: {}", e))?
+        .map_err(|e| format!("打开文件管理器任务异常: {}", e))?
     }
 
     /// Lightweight read-only Git summary for the project header pill.

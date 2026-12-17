@@ -130,6 +130,33 @@ pub fn scan_project_dir(path: &Path) -> Result<ScannedProject, String> {
     })
 }
 
+#[cfg(windows)]
+fn maven_wrapper_name() -> &'static str {
+    "mvnw.cmd"
+}
+#[cfg(unix)]
+fn maven_wrapper_name() -> &'static str {
+    "mvnw"
+}
+
+#[cfg(windows)]
+fn gradle_wrapper_name() -> &'static str {
+    "gradlew.bat"
+}
+#[cfg(unix)]
+fn gradle_wrapper_name() -> &'static str {
+    "gradlew"
+}
+
+/// Join a relative path with the native separator (used for displayed `java -jar` args).
+fn rel_join(a: &str, b: &str) -> String {
+    if cfg!(windows) {
+        format!("{}\\{}", a, b)
+    } else {
+        format!("{}/{}", a, b)
+    }
+}
+
 fn strip_win_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(stripped) = s.strip_prefix("\\\\?\\UNC\\") {
@@ -505,7 +532,7 @@ fn scan_maven_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProj
     let is_spring = raw_lower.contains("spring-boot")
         || raw_lower.contains("org.springframework.boot")
         || has_spring_config_files(dir);
-    let wrapper = find_wrapper_upward(dir, "mvnw.cmd");
+    let wrapper = find_wrapper_upward(dir, maven_wrapper_name());
     let command = wrapper
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
@@ -545,7 +572,7 @@ fn scan_maven_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedProj
     ];
 
     if let Some(jar_name) = find_runnable_jars(&dir.join("target")).into_iter().next() {
-        let rel_jar = format!("target\\{}", jar_name);
+        let rel_jar = rel_join("target", &jar_name);
         let jar_args = vec![
             "-jar".into(),
             rel_jar,
@@ -584,7 +611,7 @@ fn scan_gradle_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedPro
         || raw_lower.contains("org.springframework.boot")
         || has_spring_config_files(dir);
 
-    let wrapper = find_wrapper_upward(dir, "gradlew.bat");
+    let wrapper = find_wrapper_upward(dir, gradle_wrapper_name());
     let command = wrapper
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
@@ -640,7 +667,7 @@ fn scan_gradle_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedPro
         .into_iter()
         .next()
     {
-        let rel_jar = format!("build\\libs\\{}", jar_name);
+        let rel_jar = rel_join(&rel_join("build", "libs"), &jar_name);
         let jar_args = vec![
             "-jar".into(),
             rel_jar,
@@ -749,7 +776,14 @@ fn scan_python_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedPro
     } else if let Some(py) = venv_python {
         (py.to_string_lossy().to_string(), "venv".into(), vec![])
     } else {
-        ("python".into(), "python".into(), vec![])
+        #[cfg(windows)]
+        {
+            ("python".into(), "python".into(), vec![])
+        }
+        #[cfg(unix)]
+        {
+            ("python3".into(), "python3".into(), vec![])
+        }
     };
 
     let mut args = prefix_args.clone();
@@ -824,12 +858,21 @@ fn scan_python_project(dir: &Path, cwd: &str, fallback_name: &str) -> ScannedPro
 }
 
 fn find_venv_python(dir: &Path) -> Option<PathBuf> {
-    [
+    #[cfg(windows)]
+    let candidates = [
         dir.join(".venv").join("Scripts").join("python.exe"),
         dir.join("venv").join("Scripts").join("python.exe"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    ];
+    #[cfg(unix)]
+    let candidates = [
+        dir.join(".venv").join("bin").join("python3"),
+        dir.join(".venv").join("bin").join("python"),
+        dir.join("venv").join("bin").join("python3"),
+        dir.join("venv").join("bin").join("python"),
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 fn scan_docker_compose(cwd: &str, fallback_name: &str) -> ScannedProject {
@@ -919,7 +962,7 @@ mod tests {
         // Gradle
         let gdir = tempfile::tempdir().unwrap();
         fs::write(gdir.path().join("build.gradle.kts"), "plugins { id(\"org.springframework.boot\") }").unwrap();
-        fs::write(gdir.path().join("gradlew.bat"), "@echo off\r\n").unwrap();
+        fs::write(gdir.path().join(gradle_wrapper_name()), "@echo off\r\n").unwrap();
         let g = scan_project_dir(gdir.path()).unwrap();
         assert_eq!(g.project_type, "gradle");
         assert_eq!(
@@ -948,14 +991,17 @@ mod tests {
 
         // Python venv
         let pdir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
         let venv_py = pdir.path().join(".venv").join("Scripts").join("python.exe");
+        #[cfg(unix)]
+        let venv_py = pdir.path().join(".venv").join("bin").join("python3");
         fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
         fs::write(&venv_py, "").unwrap();
         fs::write(pdir.path().join("requirements.txt"), "fastapi\nuvicorn\n").unwrap();
         let p = scan_project_dir(pdir.path()).unwrap();
         assert_eq!(p.project_type, "python");
         assert_eq!(p.detected_manager.as_deref(), Some("venv"));
-        assert!(p.command.ends_with("python.exe"));
+        assert!(p.command.ends_with(if cfg!(windows) { "python.exe" } else { "python3" }));
         assert_eq!(p.expected_port, Some(8000));
     }
 
@@ -968,7 +1014,7 @@ mod tests {
             "<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>",
         )
         .unwrap();
-        fs::write(mdir.path().join("mvnw.cmd"), "@echo off\r\n").unwrap();
+        fs::write(mdir.path().join(maven_wrapper_name()), "@echo off\r\n").unwrap();
         fs::create_dir_all(mdir.path().join("target")).unwrap();
         fs::write(mdir.path().join("target").join("order-service-plain.jar"), "").unwrap();
         fs::write(mdir.path().join("target").join("order-service.jar"), "").unwrap();
@@ -985,9 +1031,9 @@ mod tests {
             s.command == "java"
                 && s.args
                     == vec![
-                        "-jar",
-                        "target\\order-service.jar",
-                        "--spring.profiles.active=dev",
+                        "-jar".to_string(),
+                        rel_join("target", "order-service.jar"),
+                        "--spring.profiles.active=dev".to_string(),
                     ]
         }));
 
@@ -1050,9 +1096,9 @@ mod tests {
             s.command == "java"
                 && s.args
                     == vec![
-                        "-jar",
-                        "build\\libs\\api-0.1.0.jar",
-                        "--spring.profiles.active=dev",
+                        "-jar".to_string(),
+                        rel_join(&rel_join("build", "libs"), "api-0.1.0.jar"),
+                        "--spring.profiles.active=dev".to_string(),
                     ]
         }));
 

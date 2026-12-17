@@ -9,22 +9,36 @@
 //!   connected over two local-only Named Pipes with mutual PID verification + 256-bit token handshake.
 //! - All projects multiplex over that single elevated host and automatically terminate if DevDeck exits.
 
+#[cfg(windows)]
 pub mod conpty_win;
+#[cfg(unix)]
+pub mod pty_unix;
 
+#[cfg(windows)]
 use crate::terminal::conpty_win::{
+    is_current_process_elevated, list_available_shells, ConPtySession, ConPtySpawnOptions,
+    ShellInfo,
+};
+#[cfg(unix)]
+use crate::terminal::pty_unix::{
     is_current_process_elevated, list_available_shells, ConPtySession, ConPtySpawnOptions,
     ShellInfo,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::ipc::Channel;
+#[cfg(windows)]
 use uuid::Uuid;
 
 const MAX_REPLAY_BYTES: usize = 128 * 1024;
+#[cfg(any(windows, test))]
 const FRAME_CONTROL_JSON: u8 = 1;
+#[cfg(any(windows, test))]
 const FRAME_RAW_DATA: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +96,7 @@ pub enum TerminalStreamPayload {
     },
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum HostCommand {
@@ -106,6 +121,7 @@ enum HostCommand {
     Shutdown,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "camelCase")]
 enum HelperEvent {
@@ -125,6 +141,7 @@ enum HelperEvent {
     },
 }
 
+#[cfg(any(windows, test))]
 fn encode_control_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
     let json = serde_json::to_vec(msg).map_err(|e| format!("序列化控制帧失败: {}", e))?;
     let mut frame = Vec::with_capacity(5 + json.len());
@@ -134,6 +151,7 @@ fn encode_control_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
     Ok(frame)
 }
 
+#[cfg(any(windows, test))]
 fn encode_raw_frame(session_id: &str, data: &[u8]) -> Vec<u8> {
     let sid = session_id.as_bytes();
     let payload_len = 2 + sid.len() + data.len();
@@ -146,6 +164,7 @@ fn encode_raw_frame(session_id: &str, data: &[u8]) -> Vec<u8> {
     frame
 }
 
+#[cfg(any(windows, test))]
 fn decode_raw_payload(payload: &[u8]) -> Option<(String, &[u8])> {
     if payload.len() < 2 {
         return None;
@@ -271,15 +290,18 @@ struct ActiveSubscriber {
 
 enum BackendHost {
     DirectLocal(StdMutex<HashMap<String, Arc<ConPtySession>>>),
+    #[cfg(windows)]
     ElevatedBridge(Arc<ElevatedBridgeClient>),
 }
 
+#[cfg(windows)]
 struct ElevatedBridgeClient {
     cmd_pipe: StdMutex<Option<conpty_win::OwnedHandle>>,
     _helper_proc: conpty_win::OwnedHandle,
     alive: AtomicBool,
 }
 
+#[cfg(windows)]
 impl ElevatedBridgeClient {
     fn send_frame(&self, frame: &[u8]) -> Result<(), String> {
         if !self.alive.load(Ordering::Acquire) {
@@ -360,6 +382,7 @@ impl TerminalManager {
         let guard = self.host.lock().unwrap();
         match guard.as_ref() {
             Some(BackendHost::DirectLocal(_)) => true,
+            #[cfg(windows)]
             Some(BackendHost::ElevatedBridge(client)) => client.alive.load(Ordering::Acquire),
             None => false,
         }
@@ -383,15 +406,24 @@ impl TerminalManager {
             return Ok(());
         }
 
-        let tm = Arc::clone(self);
-        let bridge = tokio::task::spawn_blocking(move || tm.connect_new_elevated_bridge())
-            .await
-            .map_err(|e| format!("启动管理员终端宿主任务异常: {}", e))??;
+        #[cfg(windows)]
+        {
+            let tm = Arc::clone(self);
+            let bridge = tokio::task::spawn_blocking(move || tm.connect_new_elevated_bridge())
+                .await
+                .map_err(|e| format!("启动管理员终端宿主任务异常: {}", e))??;
 
-        *self.host.lock().unwrap() = Some(BackendHost::ElevatedBridge(bridge));
-        Ok(())
+            *self.host.lock().unwrap() = Some(BackendHost::ElevatedBridge(bridge));
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            *self.host.lock().unwrap() = Some(BackendHost::DirectLocal(StdMutex::new(HashMap::new())));
+            Ok(())
+        }
     }
 
+    #[cfg(windows)]
     fn connect_new_elevated_bridge(self: &Arc<Self>) -> Result<Arc<ElevatedBridgeClient>, String> {
         let exe_path =
             std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
@@ -638,6 +670,7 @@ impl TerminalManager {
                     .insert(req.project_id.clone(), session);
                 Ok(())
             }
+            #[cfg(windows)]
             Some(BackendHost::ElevatedBridge(client)) => {
                 let cmd = HostCommand::Spawn {
                     session_id: req.project_id.clone(),
@@ -670,6 +703,7 @@ impl TerminalManager {
                     Err("终端会话尚未启动或已退出".into())
                 }
             }
+            #[cfg(windows)]
             Some(BackendHost::ElevatedBridge(client)) => {
                 let frame = encode_raw_frame(project_id, data.as_bytes());
                 client.send_frame(&frame)
@@ -689,6 +723,7 @@ impl TerminalManager {
                     Ok(())
                 }
             }
+            #[cfg(windows)]
             Some(BackendHost::ElevatedBridge(client)) => {
                 let frame = encode_control_frame(&HostCommand::Resize {
                     session_id: project_id.to_string(),
@@ -715,6 +750,7 @@ impl TerminalManager {
                     sess.terminate();
                 }
             }
+            #[cfg(windows)]
             Some(BackendHost::ElevatedBridge(client)) => {
                 if let Ok(frame) = encode_control_frame(&HostCommand::Kill {
                     session_id: project_id.to_string(),
@@ -737,6 +773,7 @@ impl TerminalManager {
                     s.terminate();
                 }
             }
+            #[cfg(windows)]
             Some(BackendHost::ElevatedBridge(client)) => {
                 client.shutdown();
             }
@@ -798,6 +835,7 @@ impl TerminalManager {
         }
     }
 
+    #[cfg(windows)]
     fn on_session_error(
         &self,
         project_id: &str,
@@ -825,6 +863,7 @@ impl TerminalManager {
         }
     }
 
+    #[cfg(windows)]
     fn on_bridge_disconnected(&self) {
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -841,6 +880,7 @@ impl TerminalManager {
     }
 }
 
+#[cfg(windows)]
 fn read_overlapped_frame(pipe: &conpty_win::OwnedHandle) -> Result<(u8, Vec<u8>), String> {
     let mut header = [0u8; 5];
     conpty_win::overlapped_read_exact(pipe, &mut header)?;
@@ -856,6 +896,7 @@ fn read_overlapped_frame(pipe: &conpty_win::OwnedHandle) -> Result<(u8, Vec<u8>)
     Ok((tag, payload))
 }
 
+#[cfg(windows)]
 fn read_sync_frame(handle: windows::Win32::Foundation::HANDLE) -> Result<(u8, Vec<u8>), String> {
     let mut header = [0u8; 5];
     conpty_win::sync_read_exact(handle, &mut header)?;
@@ -876,6 +917,7 @@ fn read_sync_frame(handle: windows::Win32::Foundation::HANDLE) -> Result<(u8, Ve
 // Intercepted on line 1 of `main.rs` BEFORE `tauri-plugin-single-instance`!
 // ============================================================================
 
+#[cfg(windows)]
 pub fn run_internal_admin_pty_if_requested() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) != Some("--internal-admin-pty") {
@@ -1054,6 +1096,12 @@ pub fn run_internal_admin_pty_if_requested() -> Option<i32> {
     Some(0)
 }
 
+/// macOS/Linux has no elevated helper host process; nothing to intercept.
+#[cfg(unix)]
+pub fn run_internal_admin_pty_if_requested() -> Option<i32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,6 +1137,7 @@ mod tests {
         assert_eq!(ctrl[0], FRAME_CONTROL_JSON);
     }
 
+    #[cfg(windows)]
     #[test]
     fn conpty_spawns_cmd_executes_command_and_terminates_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1154,5 +1203,63 @@ mod tests {
         assert_eq!(buf.snapshot_text(), "");
         buf.push_bytes("PS D:\\work> ".as_bytes());
         assert_eq!(buf.snapshot_text(), "PS D:\\work> ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_spawns_shell_executes_command_and_terminates_cleanly() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().unwrap();
+        let output = Arc::new(StdMutex::new(String::new()));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        let out_clone = Arc::clone(&output);
+        let exit_clone = Arc::clone(&exited);
+
+        let sess = ConPtySession::spawn(
+            ConPtySpawnOptions {
+                cwd: tmp.path(),
+                shell: "sh",
+                cols: 100,
+                rows: 30,
+                extra_paths: &[],
+                project_env: &BTreeMap::new(),
+            },
+            move |bytes| {
+                out_clone
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(bytes));
+            },
+            move |_| {
+                exit_clone.store(true, Ordering::Release);
+            },
+        )
+        .expect("spawn PTY sh");
+
+        sess.write(b"echo DEVDECK_PTY_OK\nexit\n")
+            .expect("write to pty");
+
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(6) {
+            if output.lock().unwrap().contains("DEVDECK_PTY_OK")
+                && exited.load(Ordering::Acquire)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+
+        sess.terminate();
+        let captured = output.lock().unwrap().clone();
+        assert!(
+            captured.contains("DEVDECK_PTY_OK"),
+            "Expected DEVDECK_PTY_OK in PTY output, got: {:?}",
+            captured
+        );
+        assert!(
+            exited.load(Ordering::Acquire),
+            "Expected PTY natural exit callback after `exit` command"
+        );
     }
 }

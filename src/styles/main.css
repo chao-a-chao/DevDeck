@@ -4287,3 +4287,28 @@ html.is-sidebar-collapsed .collapsed-chrome {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==========================================================================
+   macOS platform overrides
+   macOS keeps the native traffic lights (titleBarStyle: Overlay + hidden title)
+   so the custom frameless window controls are hidden and headers reserve room
+   for the traffic lights on the left.
+   ========================================================================== */
+html[data-platform="macos"] .window-controls {
+  display: none;
+}
+
+html[data-platform="macos"] .sidebar-header {
+  padding-left: 78px;
+}
+
+html[data-platform="macos"] .empty-header {
+  padding-right: 16px;
+}
+
+/* When the sidebar is collapsed the main column starts at x=0, under the traffic lights. */
+html[data-platform="macos"].is-sidebar-collapsed .empty-header,
+html[data-platform="macos"].is-sidebar-collapsed .console-header,
+html[data-platform="macos"].is-sidebar-collapsed .ports-header {
+  padding-left: 86px;
+}

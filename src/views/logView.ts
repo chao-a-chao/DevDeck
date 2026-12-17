@@ -5,6 +5,7 @@ import {
   type ProjectConfig,
   type ProjectRuntimeState,
 } from "../api/tauri";
+import { IS_MACOS } from "../utils/platform";
 import { store } from "../store";
 import { renderAnsiToFragment, stripAnsiText } from "../utils/ansi";
 import { normalizeExternalUrl } from "../utils/url";
@@ -213,7 +214,7 @@ export class LogView {
       try {
         await api.openInExplorer(p.id);
       } catch (err) {
-        showToast({ kind: "error", title: "打开资源管理器失败", message: String(err) });
+        showToast({ kind: "error", title: IS_MACOS ? "打开访达失败" : "打开资源管理器失败", message: String(err) });
       }
     });
 
@@ -511,7 +512,7 @@ export class LogView {
     this.statusTextEl.textContent = statusLabel(state.status);
     this.cwdEl.textContent = project.cwd;
     this.cwdEl.title = project.cwd;
-    const adminTag = store.config.settings.openEditorAsAdmin ? "管理员权限 · " : "";
+    const adminTag = !IS_MACOS && store.config.settings.openEditorAsAdmin ? "管理员权限 · " : "";
     this.editorBtn.title = `在 IDE 中打开（${adminTag}全局设置：${store.config.settings.defaultEditor || "code"}）`;
 
     this.tickUptime();

@@ -4,6 +4,8 @@ pub mod git;
 pub mod ports;
 pub mod process;
 pub mod scanner;
+#[cfg(unix)]
+pub mod sys_macos;
 pub mod terminal;
 pub mod tray;
 
@@ -53,6 +55,54 @@ impl AppState {
 // ============================================================================
 // IPC Commands (100% aligned with DESIGN.md Section 6)
 // ============================================================================
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInfo {
+    /// "macos" | "windows" | "linux"
+    pub os: String,
+    pub arch: String,
+    pub is_macos: bool,
+    pub is_windows: bool,
+    pub default_shell: String,
+    pub path_separator: String,
+}
+
+#[tauri::command]
+fn get_platform_info() -> PlatformInfo {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        std::env::consts::ARCH
+    };
+    PlatformInfo {
+        os: os.to_string(),
+        arch: arch.to_string(),
+        is_macos: cfg!(target_os = "macos"),
+        is_windows: cfg!(target_os = "windows"),
+        default_shell: if cfg!(target_os = "macos") {
+            "zsh".to_string()
+        } else if cfg!(target_os = "windows") {
+            "powershell".to_string()
+        } else {
+            "bash".to_string()
+        },
+        path_separator: if cfg!(target_os = "windows") {
+            ";".to_string()
+        } else {
+            ":".to_string()
+        },
+    }
+}
 
 #[tauri::command]
 async fn get_workspace_snapshot(state: State<'_, AppState>) -> Result<WorkspaceSnapshot, String> {
@@ -519,12 +569,25 @@ pub async fn show_or_rebuild_main_window(app: &AppHandle) {
         .title("DevDeck")
         .inner_size(w, h)
         .min_inner_size(920.0, 600.0)
-        .decorations(false)
         .shadow(true)
         .theme(Some(native_theme))
         .background_color(bg_color)
         .initialization_script(&init_theme_script)
         .visible(false);
+
+    // macOS: keep native traffic lights overlaid on the custom chrome (titleBarStyle Overlay),
+    // so users get standard close/minimize/zoom controls with native fullscreen gestures.
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .decorations(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.decorations(false);
+    }
 
     if let Some((x, y)) = pos {
         builder = builder.position(x, y);
@@ -642,6 +705,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
+            get_platform_info,
             get_workspace_snapshot,
             save_workspace_config,
             set_window_theme,
@@ -679,6 +743,14 @@ pub fn run() {
             let state = app.state::<AppState>();
             state.pm.attach_app_handle(handle.clone());
 
+            // macOS requires a standard application menu for Cmd+C / Cmd+V / Cmd+A / Cmd+Z
+            // clipboard shortcuts inside WKWebView text inputs.
+            #[cfg(target_os = "macos")]
+            {
+                let menu = tauri::menu::Menu::default(app.handle())?;
+                app.set_menu(menu)?;
+            }
+
             tray::setup_system_tray(&handle, &initial_config)?;
 
             // When launched with `--minimized` (auto-start on boot), skip creating WebView2
@@ -695,13 +767,38 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building DevDeck Tauri application");
 
-    // Iron Law #2: Intercept ExitRequested so destroying the only window keeps the tray daemon alive
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+    // Iron Law #2: Intercept ExitRequested so destroying the only window keeps the tray daemon alive.
+    // On macOS, Cmd+Q arrives as ExitRequested { code: None }: route it through the same graceful
+    // quit confirmation + process-tree shutdown used by the tray "退出 DevDeck" action.
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
             let state = app_handle.state::<AppState>();
             if !state.is_quitting.load(Ordering::Acquire) {
                 api.prevent_exit();
+                #[cfg(target_os = "macos")]
+                if code.is_none() {
+                    let app_quit = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tray::request_graceful_app_quit(&app_quit).await;
+                    });
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = code;
             }
         }
+        // macOS Dock icon click: rebuild / reveal the main window if none is visible.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                let app_wake = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    show_or_rebuild_main_window(&app_wake).await;
+                });
+            }
+        }
+        _ => {}
     });
 }
