@@ -1758,6 +1758,36 @@ pub fn detect_installed_ides() -> Vec<DetectedIde> {
         }
     }
 
+    // Additional macOS-native / niche IDEs (lower priority than mainstream editors above)
+    let extra_specs: &[MacIdeSpec<'_>] = &[
+        ("OpenIDEA", "OpenIDEA.app", Some("Contents/Resources/bin/openidea"), &["openidea"]),
+    ];
+    for (name, bundle, cli_rel, path_cmds) in extra_specs {
+        let mut matched = false;
+        for dir in &app_dirs {
+            let app = dir.join(bundle);
+            if app.is_dir() {
+                let chosen = cli_rel
+                    .map(|rel| app.join(rel))
+                    .filter(|p| p.is_file())
+                    .unwrap_or(app);
+                matched = push_if_valid(name, chosen, "detected");
+                if matched {
+                    break;
+                }
+            }
+        }
+        if !matched {
+            for cmd in *path_cmds {
+                if let Ok(resolved) = which::which_in(cmd, Some(path_var.as_str()), Path::new(".")) {
+                    if push_if_valid(name, resolved, "path") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     found
 }
 

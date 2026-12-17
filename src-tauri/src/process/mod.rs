@@ -20,6 +20,8 @@ use crate::env_win::{
     build_fresh_project_env, resolve_command, resolve_editor_command,
     resolve_editor_command_for_target,
 };
+#[cfg(unix)]
+use crate::env_win::detect_installed_ides;
 use crate::git::{
     inspect_commit_files, inspect_git_snapshot, inspect_git_summary, resolve_repo_file_path,
     reveal_file_in_explorer, GitCommitFilesResult, GitSnapshot, GitSummary,
@@ -2267,23 +2269,82 @@ impl ProcessManager {
             )
         };
 
-        tokio::task::spawn_blocking(move || {
-            if !cwd.is_dir() {
-                return Err(format!("项目目录不存在: {}", cwd.display()));
-            }
-            let mut env = build_fresh_project_env(&extra_paths, &Default::default(), false);
-            // Strip Electron/VS Code launcher variables so direct GUI `.exe` IDEs never start in headless Node mode
-            env.remove("ELECTRON_RUN_AS_NODE");
-            env.remove("VSCODE_DEV");
-            let resolved = resolve_editor_command(&editor_cmd, &cwd, &env)?;
-            if as_admin {
-                spawn_elevated_detached(&resolved, &cwd)
-            } else {
-                spawn_detached_no_window(&resolved, &cwd, &env)
-            }
-        })
+        let fallback_editor: Option<String> = tokio::task::spawn_blocking(
+            move || -> Result<Option<String>, String> {
+                if !cwd.is_dir() {
+                    return Err(format!("项目目录不存在: {}", cwd.display()));
+                }
+                let mut env = build_fresh_project_env(&extra_paths, &Default::default(), false);
+                // Strip Electron/VS Code launcher variables so direct GUI `.exe` IDEs never start in headless Node mode
+                env.remove("ELECTRON_RUN_AS_NODE");
+                env.remove("VSCODE_DEV");
+
+                #[cfg(unix)]
+                let (resolved, fallback) = match resolve_editor_command(&editor_cmd, &cwd, &env) {
+                    Ok(r) => (r, None),
+                    Err(first_err) => {
+                        // The stored default (e.g. legacy "code") may not be installed; auto-pick a
+                        // locally detected IDE instead of failing outright.
+                        let detected = detect_installed_ides();
+                        let mut picked = None;
+                        for ide in &detected {
+                            if ide.path == editor_cmd {
+                                continue;
+                            }
+                            if let Ok(r) = resolve_editor_command(&ide.path, &cwd, &env) {
+                                picked = Some((r, ide.path.clone()));
+                                break;
+                            }
+                        }
+                        match picked {
+                            Some((r, path)) => (r, Some(path)),
+                            None => {
+                                let hint = if detected.is_empty() {
+                                    "本机未检测到常用 IDE，请点击右上角「设置」手动填写 IDE 地址（如 /Applications/Visual Studio Code.app）。"
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "已检测到本机 IDE：{}。请点击右上角「设置」选择对应 IDE（或点击「探测本机」自动填入）。",
+                                        detected
+                                            .iter()
+                                            .map(|i| format!("{} ({})", i.name, i.path))
+                                            .collect::<Vec<_>>()
+                                            .join("、")
+                                    )
+                                };
+                                return Err(format!("{} {}", first_err, hint));
+                            }
+                        }
+                    }
+                };
+
+                #[cfg(windows)]
+                let (resolved, fallback) = {
+                    let r = resolve_editor_command(&editor_cmd, &cwd, &env)?;
+                    (r, None::<String>)
+                };
+
+                if as_admin {
+                    spawn_elevated_detached(&resolved, &cwd)?;
+                } else {
+                    spawn_detached_no_window(&resolved, &cwd, &env)?;
+                }
+                Ok(fallback)
+            },
+        )
         .await
-        .map_err(|e| format!("启动编辑器任务异常: {}", e))?
+        .map_err(|e| format!("启动编辑器任务异常: {}", e))??;
+
+        // Persist the auto-detected IDE so the settings modal and later opens stay consistent.
+        if let Some(new_editor) = fallback_editor {
+            let snapshot = {
+                let mut cfg = self.config.write().await;
+                cfg.settings.default_editor = new_editor;
+                cfg.clone()
+            };
+            let _ = self.config_store.save_config(&snapshot);
+        }
+        Ok(())
     }
 
     /// Open a managed project directory in the system file manager (Explorer / Finder).
