@@ -4,7 +4,7 @@
 [![Tauri](https://img.shields.io/badge/Tauri-v2-FFC131?logo=tauri&logoColor=black)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Backend-Rust-DEA584?logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![TypeScript](https://img.shields.io/badge/Frontend-Vanilla%20TS-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg)](./LICENSE)
 
 **面向 Windows 与 macOS（Apple Silicon）全栈开发者的极致轻量级本地开发工作台。**
 
@@ -201,6 +201,10 @@ DevDeck/
 
 ---
 
-## License
+## 许可协议
 
-本项目基于 [MIT License](./LICENSE) 开源。
+本项目采用 [PolyForm Noncommercial License 1.0.0](./LICENSE)（源代码可见，非 OSI 开源协议）：
+
+- **允许**：个人学习、研究、测试、娱乐等非商业用途，可修改并按相同条款分发（须保留 [LICENSE](./LICENSE) 与版权声明）。
+- **禁止**：任何商业用途。
+- **商业授权**：商业使用须事先取得版权方（czh26、haichao）书面授权，请通过 [GitHub Issues](https://github.com/chao2949717794-arch/DevDeck/issues) 联系作者。
