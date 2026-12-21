@@ -207,4 +207,4 @@ DevDeck/
 
 - **允许**：个人学习、研究、测试、娱乐等非商业用途，可修改并按相同条款分发（须保留 [LICENSE](./LICENSE) 与版权声明）。
 - **禁止**：任何商业用途。
-- **商业授权**：商业使用须事先取得版权方（czh26、haichao）书面授权，请通过 [GitHub Issues](https://github.com/chao2949717794-arch/DevDeck/issues) 联系作者。
+- **商业授权**：商业使用须事先取得版权方（czh26、haichao）书面授权，请通过 [GitHub Issues](https://github.com/chao-a-chao/DevDeck/issues) 联系作者。
